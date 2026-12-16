@@ -45,6 +45,23 @@ def _pack_obs(
     return ids, obj, img
 
 
+def canonical_rvec(rvec: Any) -> np.ndarray:
+    """Same rotation with angle in [0, π], so every component lies in [-π, π].
+
+    solvePnP / solvePnPRefineLM may return an equivalent rotation vector with norm in
+    (π, 2π) — seen with weak cameras (few landmarks) — which then sat outside the bounds
+    of the pose-prior refinement ("Initial guess is outside of provided bounds").
+    """
+    rv = np.asarray(rvec, dtype=np.float64).reshape(3)
+    theta = float(np.linalg.norm(rv))
+    if not np.isfinite(theta):
+        return np.zeros(3, dtype=np.float64)
+    if theta > np.pi:
+        k = np.floor((theta + np.pi) / (2.0 * np.pi))
+        rv = rv * ((theta - 2.0 * np.pi * k) / theta)
+    return rv
+
+
 def camera_center_world(R: np.ndarray, tvec: np.ndarray) -> np.ndarray:
     """World-frame camera center. OpenCV: X_cam = R @ X_world + t → C = -Rᵀ t."""
     t = np.asarray(tvec, dtype=np.float64).reshape(3)
@@ -263,6 +280,7 @@ def solve_camera_pnp(
     else:
         intr_out = {**intrinsics, "camera_matrix": K_base.tolist()}
 
+    rvec = canonical_rvec(rvec).reshape(3, 1)
     K_out, D_out = _K_D(intr_out)
     D_out_col = D_out.reshape(-1, 1)
     proj, _ = cv2.projectPoints(obj.reshape(-1, 1, 3), rvec, tvec, K_out, D_out_col)
@@ -347,7 +365,7 @@ def refine_poses_with_priors(
             return results
         packs[c] = packed
         intrs[c] = results["cameras"][c]["intrinsics"]
-        r0[c] = np.asarray(results["cameras"][c]["rvec"], dtype=np.float64)
+        r0[c] = canonical_rvec(results["cameras"][c]["rvec"])
 
     outside = float(priors.get("sideline_outside_m") or 0.05)
     x_left = -7.5 - outside
@@ -426,10 +444,19 @@ def refine_poses_with_priors(
         dtype=np.float64,
     )
 
-    fit = least_squares(
-        residuals, x0, method="trf", loss="soft_l1", f_scale=20.0,
-        bounds=(lo, hi), max_nfev=500,
-    )
+    # Start strictly inside the bounds (NaN centres from a degenerate PnP → middle of the range)
+    x0 = np.where(np.isfinite(x0), x0, (lo + hi) / 2.0)
+    x0 = np.clip(x0, lo + 1e-6, hi - 1e-6)
+    try:
+        fit = least_squares(
+            residuals, x0, method="trf", loss="soft_l1", f_scale=20.0,
+            bounds=(lo, hi), max_nfev=500,
+        )
+    except (ValueError, np.linalg.LinAlgError) as exc:
+        # Keep the per-camera PnP poses rather than failing the whole calibration
+        print(f"  [calibration] 先验联合优化失败，保留各机位单独求解的位姿: {exc}", flush=True)
+        results.setdefault("summary", {})["pose_prior_error"] = str(exc)
+        return results
     parsed = unpack(fit.x)
     shared_z = float(fit.x[-1])
 
@@ -443,7 +470,7 @@ def refine_poses_with_priors(
         )
         err = np.linalg.norm(proj.reshape(-1, 2) - img, axis=1)
         res = results["cameras"][c]
-        res["rvec"] = rv.reshape(-1).tolist()
+        res["rvec"] = canonical_rvec(rv).tolist()
         res["tvec"] = t.reshape(-1).tolist()
         res["rotation_matrix"] = R.tolist()
         res["camera_center_world"] = C.tolist()
