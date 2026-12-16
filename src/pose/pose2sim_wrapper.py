@@ -10,7 +10,7 @@ import numpy as np
 from src.cameras.registry import get_camera_ids
 from src.cameras.temporal import build_per_camera_timelines, collect_student_kpts_at_time
 from src.config import data_path, load_yaml
-from src.pose.angles import compute_frame_angles
+from src.pose.angles import L_MIDDLE_MCP, R_MIDDLE_MCP, compute_frame_angles, finite_or_none
 
 
 def _triangulate_stub(
@@ -28,6 +28,12 @@ def _triangulate_stub(
     if len(cams) > 1:
         for cam in cams[1:]:
             base[:, :2] = (base[:, :2] + points_per_cam[cam][:, :2]) / 2
+    for joint in (L_MIDDLE_MCP, R_MIDDLE_MCP):
+        if joint >= len(base):
+            continue
+        observations = [k[joint, :2] for k in points_per_cam.values()
+                        if joint < len(k) and k[joint, 2] >= 0.3 and np.isfinite(k[joint, :2]).all()]
+        base[joint, :2] = np.mean(observations, axis=0) if observations else np.nan
     base[:, 2] = 1.5 + 0.001 * base[:, 1]
     return base.astype(np.float32)
 
@@ -122,7 +128,7 @@ def run_pose3d_session(
             frames_3d.append(k3)
             timestamps.append(ts)
             ang = compute_frame_angles(k3)
-            angle_series.append({"timestamp_ms": ts, **ang})
+            angle_series.append({"timestamp_ms": ts, **{key: finite_or_none(value) for key, value in ang.items()}})
 
         trc_path = out3d / f"{sid}.trc"
         _write_trc(trc_path, frames_3d, timestamps=timestamps)

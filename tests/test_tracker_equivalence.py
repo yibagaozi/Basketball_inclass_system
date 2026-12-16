@@ -93,7 +93,8 @@ def test_color_batch_is_bit_identical():
         sims, decs = clothing_color_match_batch(q, G, ok, W)
         for m, s in enumerate(samples):
             info = clothing_color_match_info(q, s, part_weights=w)
-            assert sims[m] == info["similarity"]  # exact
+            # Python 3.12+ 的内置 sum() 对浮点做补偿求和，与 numpy 只差最后一位（~1e-16）
+            assert sims[m] == pytest.approx(info["similarity"], rel=1e-12, abs=1e-15)
             assert bool(decs[m]) == info["shoe_decisive"]
 
 

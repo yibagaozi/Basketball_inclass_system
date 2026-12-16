@@ -7,7 +7,7 @@ from typing import Any
 
 import numpy as np
 
-from src.action.halpe2h36m import wholebody133_to_h36m
+from src.action.halpe2h36m import h36m_with_palms
 from src.pose.angles import compute_h36m_angles, pack_angle_row
 from src.pose.triangulate import load_camera_calibration, triangulate_skeleton17
 from src.streaming.fast_path import RingFrame, TimestampRingBuffer, is_sorted, nearest_index_first, ring_items
@@ -25,14 +25,8 @@ def _kpts_arr(person: dict[str, Any]) -> np.ndarray | None:
         out[:, :2] = arr
         out[:, 2] = 1.0
         arr = out
-    if arr.shape[0] >= 133:
-        return wholebody133_to_h36m(arr)
-    if arr.shape[0] >= 17:
-        # already H36M-ish / COCO-17 — convert via 133 pad
-        from src.action.halpe2h36m import coco17_to_wholebody133
+    return h36m_with_palms(arr)
 
-        return wholebody133_to_h36m(coco17_to_wholebody133(arr[:17]))
-    return None
 
 
 def _person_for_student(payload: dict[str, Any], student_id: str | None) -> dict[str, Any] | None:
@@ -152,7 +146,7 @@ def angles_for_window(
             if k is not None:
                 kpts_by_cam[cam] = k
         if len(usable_cams) >= 2 and len([c for c in kpts_by_cam if c in cameras]) >= 2:
-            xyz, _conf = triangulate_skeleton17(kpts_by_cam, cameras)
+            xyz, _conf = triangulate_skeleton17(kpts_by_cam, cameras, joint_count=19)
             ang = compute_h36m_angles(xyz, shooting_hand=shooting_hand)
         else:
             ang = {}

@@ -93,20 +93,21 @@ def triangulate_skeleton17(
     cameras: dict[str, dict[str, Any]],
     conf_thr: float = 0.3,
     min_views: int = 2,
+    joint_count: int = 17,
 ) -> tuple[np.ndarray, np.ndarray]:
     """
     kpts_by_cam: cam_id -> (17, 2|3) with optional conf in col 2.
     Returns xyz (17,3) and conf (17,) — conf = fraction of views used.
     """
-    xyz = np.full((17, 3), np.nan, dtype=np.float64)
-    conf = np.zeros(17, dtype=np.float64)
-    for j in range(17):
+    xyz = np.full((joint_count, 3), np.nan, dtype=np.float64)
+    conf = np.zeros(joint_count, dtype=np.float64)
+    for j in range(joint_count):
         obs = {}
         for cid, k in kpts_by_cam.items():
             if k is None or len(k) <= j:
                 continue
             c = float(k[j, 2]) if k.shape[1] > 2 else 1.0
-            if c < conf_thr:
+            if cid not in cameras or not np.isfinite(k[j]).all() or c < conf_thr:
                 continue
             obs[cid] = (float(k[j, 0]), float(k[j, 1]))
         X = triangulate_joint(obs, cameras, min_views=min_views)

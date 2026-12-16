@@ -9,7 +9,8 @@ from typing import Any
 import cv2
 import numpy as np
 
-from src.action.halpe2h36m import wholebody133_to_h36m
+from src.action.halpe2h36m import h36m_with_palms
+from src.pose.angles import compute_h36m_angles, finite_or_none
 from src.cameras.temporal import frame_to_timestamp_ms
 from src.pose.triangulate import (
     load_camera_calibration,
@@ -172,7 +173,7 @@ def extract_cam_pose_window(
                 k = np.asarray(kpts, dtype=np.float64)
                 # zero low-conf joints
                 k[k[:, 2] < kpt_thr, 2] = 0.0
-                h36m = wholebody133_to_h36m(k)
+                h36m = h36m_with_palms(k)
                 # Require core joints
                 core = [PELVIS, R_HIP, L_HIP, R_ANKLE, L_ANKLE]
                 if sum(1 for j in core if float(h36m[j, 2]) >= kpt_thr) >= 3:
@@ -286,7 +287,8 @@ def triangulate_clip_sequence(
         if len(k17) < 2:
             t += step_ms
             continue
-        xyz, conf = triangulate_skeleton17(k17, cameras, conf_thr=conf_thr, min_views=2)
+        extended, confidence = triangulate_skeleton17(k17, cameras, conf_thr=conf_thr, joint_count=19)
+        xyz, conf = extended[:17], confidence[:17]
         ok, reason = skeleton_plausible(xyz, conf, conf_thr=0.15)
         if not ok:
             t += step_ms
@@ -295,7 +297,9 @@ def triangulate_clip_sequence(
         if reproj > max_reproj_px:
             t += step_ms
             continue
+        angles = compute_h36m_angles(extended)
         frames_out.append({
+            "wrist_angles": {key: finite_or_none(angles[key]) for key in ("left_wrist", "right_wrist")},
             "t_ms": round(t, 1),
             "joints": xyz.tolist(),
             "conf": conf.tolist(),
@@ -504,6 +508,7 @@ def process_group_action_skeletons(
                 "frame": i,
                 "t_ms": fr["t_ms"],
                 "joints": fr["joints"],
+                "wrist_angles": fr["wrist_angles"],
                 "conf": fr["conf"],
                 "foot_z_m": fr.get("foot_z_m"),
                 "reproj_px": fr.get("reproj_px"),

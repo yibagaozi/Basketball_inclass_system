@@ -11,7 +11,7 @@ L_WRIST, R_WRIST = 9, 10
 L_HIP, R_HIP = 11, 12
 L_KNEE, R_KNEE = 13, 14
 L_ANKLE, R_ANKLE = 15, 16
-R_HAND_START = 112  # right hand 21 pts; index 8 approx MCP in hand block
+L_MIDDLE_MCP, R_MIDDLE_MCP = 91 + 9, 112 + 9  # middle-finger base in each hand block
 
 # H36M-17
 H36M_R_HIP, H36M_R_KNEE, H36M_R_ANKLE = 1, 2, 3
@@ -51,16 +51,13 @@ def compute_frame_angles(
 ) -> dict[str, float]:
     """kpts3d: (133, 3) world coordinates in meters."""
     k = kpts3d
-    rh_mcp = k[R_HAND_START + 8] if k.shape[0] > R_HAND_START + 8 else k[R_WRIST] + np.array([0.05, 0, 0])
-    lh_mcp = k[L_WRIST] + np.array([-0.05, 0, 0])
-
     out = {
         "left_knee": angle_at_joint(k[L_HIP], k[L_KNEE], k[L_ANKLE]),
         "right_knee": angle_at_joint(k[R_HIP], k[R_KNEE], k[R_ANKLE]),
         "left_elbow": angle_at_joint(k[L_SHOULDER], k[L_ELBOW], k[L_WRIST]),
         "right_elbow": angle_at_joint(k[R_SHOULDER], k[R_ELBOW], k[R_WRIST]),
-        "right_wrist": angle_at_joint(k[R_ELBOW], k[R_WRIST], rh_mcp),
-        "left_wrist": angle_at_joint(k[L_ELBOW], k[L_WRIST], lh_mcp),
+        "right_wrist": angle_at_joint(k[R_ELBOW], k[R_WRIST], k[R_MIDDLE_MCP]) if len(k) > R_MIDDLE_MCP else float("nan"),
+        "left_wrist": angle_at_joint(k[L_ELBOW], k[L_WRIST], k[L_MIDDLE_MCP]) if len(k) > L_MIDDLE_MCP else float("nan"),
         "wrist_height_m": float(k[R_WRIST, 2]) if not np.isnan(k[R_WRIST, 2]) else float(k[R_WRIST, 1]),
     }
     if shooting_hand in ("left", "right"):
@@ -76,24 +73,18 @@ def compute_h36m_angles(
     """
     Court-world H36M-17 joints (N,3) in meters → dashboard angle keys.
 
-    Wrist angle approximates forearm continuity (elbow–wrist–virtual tip).
+    Optional rows 17 and 18 are measured left and right middle-finger bases.
     """
     k = np.asarray(joints17, dtype=np.float64)
     if k.ndim != 2 or k.shape[0] < 17 or k.shape[1] < 3:
         return {}
-    forearm = k[H36M_R_WRIST] - k[H36M_R_ELBOW]
-    fn = float(np.linalg.norm(forearm))
-    tip = k[H36M_R_WRIST] + (forearm / (fn + 1e-6)) * 0.08
-    l_forearm = k[H36M_L_WRIST] - k[H36M_L_ELBOW]
-    lfn = float(np.linalg.norm(l_forearm))
-    ltip = k[H36M_L_WRIST] + (l_forearm / (lfn + 1e-6)) * 0.08
     out = {
         "left_knee": angle_at_joint(k[H36M_L_HIP], k[H36M_L_KNEE], k[H36M_L_ANKLE]),
         "right_knee": angle_at_joint(k[H36M_R_HIP], k[H36M_R_KNEE], k[H36M_R_ANKLE]),
         "left_elbow": angle_at_joint(k[H36M_L_SHOULDER], k[H36M_L_ELBOW], k[H36M_L_WRIST]),
         "right_elbow": angle_at_joint(k[H36M_R_SHOULDER], k[H36M_R_ELBOW], k[H36M_R_WRIST]),
-        "right_wrist": angle_at_joint(k[H36M_R_ELBOW], k[H36M_R_WRIST], tip),
-        "left_wrist": angle_at_joint(k[H36M_L_ELBOW], k[H36M_L_WRIST], ltip),
+        "right_wrist": angle_at_joint(k[H36M_R_ELBOW], k[H36M_R_WRIST], k[18]) if len(k) > 18 else float("nan"),
+        "left_wrist": angle_at_joint(k[H36M_L_ELBOW], k[H36M_L_WRIST], k[17]) if len(k) > 17 else float("nan"),
         "wrist_height_m": float(k[H36M_R_WRIST, 2]),
     }
     if shooting_hand in ("left", "right"):

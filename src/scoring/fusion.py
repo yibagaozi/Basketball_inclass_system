@@ -49,9 +49,9 @@ def _load_actions(session_id: str, student_id: str) -> StudentActions | None:
 def _metric_value(angles: dict, metric_cfg: dict) -> float:
     joint = metric_cfg.get("joint")
     metric = metric_cfg.get("metric")
-    if joint and joint in angles:
+    if joint and angles.get(joint) is not None:
         return float(angles[joint])
-    if metric == "wrist_height_m" and "wrist_height_m" in angles:
+    if metric == "wrist_height_m" and angles.get("wrist_height_m") is not None:
         return float(angles["wrist_height_m"])
     return float("nan")
 

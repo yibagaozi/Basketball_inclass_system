@@ -73,6 +73,13 @@ def _angles_from_skeleton3d(
         return None
     joints = np.asarray(best.get("joints"), dtype=np.float64)
     ang = compute_h36m_angles(joints, shooting_hand=shooting_hand)
+    for side in ("left", "right"):
+        key = f"{side}_wrist"
+        value = (best.get("wrist_angles") or {}).get(key)
+        if value is not None:
+            ang[key] = value
+            if shooting_hand == side:
+                ang["shooting_wrist"] = value
     out = {k: round(float(v), 1) for k, v in ang.items() if k in ANGLE_KEYS and v == v}
     return out or None
 

@@ -9,7 +9,7 @@ import numpy as np
 
 from src.action.halpe2h36m import wholebody133_to_h36m
 from src.config import data_path
-from src.pose.angles import compute_frame_angles
+from src.pose.angles import L_MIDDLE_MCP, R_MIDDLE_MCP, compute_frame_angles
 from src.types import ActionClip
 
 H36M_JOINT_NAMES = [
@@ -41,6 +41,10 @@ def kpts133_to_pseudo3d(kpts: np.ndarray) -> np.ndarray:
         k3 = np.hstack([k3, conf])
     h = float(np.nanmax(k3[:, 1]) - np.nanmin(k3[:, 1]) + 1e-6)
     k3[:, 2] = (1.0 - (k3[:, 1] - np.nanmin(k3[:, 1])) / h) * 1.5 + 0.5
+    if kpts.shape[1] > 2:
+        for joint in (L_MIDDLE_MCP, R_MIDDLE_MCP):
+            if joint < len(kpts) and not kpts[joint, 2] >= 0.3:
+                k3[joint] = np.nan
     return k3
 
 

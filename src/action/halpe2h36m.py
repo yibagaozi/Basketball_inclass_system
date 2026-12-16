@@ -73,3 +73,13 @@ def wholebody133_to_h36m(kpts: np.ndarray) -> np.ndarray:
     halpe[19] = (c17[11] + c17[12]) / 2  # hip
     seq = halpe[np.newaxis, ...]
     return halpe26_to_h36m(seq)[0]
+
+
+def h36m_with_palms(kpts: np.ndarray) -> np.ndarray:
+    """Append left/right middle MCP observations to the 17 body joints."""
+    from src.pose.angles import L_MIDDLE_MCP, R_MIDDLE_MCP
+
+    body = wholebody133_to_h36m(kpts)
+    if len(kpts) < 133:
+        return body
+    return np.vstack((body, kpts[[L_MIDDLE_MCP, R_MIDDLE_MCP]]))
