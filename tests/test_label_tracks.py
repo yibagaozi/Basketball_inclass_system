@@ -107,6 +107,9 @@ def test_prepare_groups_label_and_eval(tmp_path, monkeypatch):
     assert tracks["cam_01#1"]["group"] == tracks["cam_01#3"]["group"] != tracks["cam_01#2"]["group"]
     assert (out / "groups" / f"{tracks['cam_01#1']['group']}.jpg").is_file()
     assert len(list((out / "crops").glob("*.jpg"))) == 6 + 6 + 6
+    z = np.load(out / "features.npz")
+    assert z["s_feats"].shape == (18, 512) and set(z["s_keys"]) == {"cam_01#1", "cam_01#2", "cam_01#3"}
+    assert float(z["s_h"][0]) == 160.0
 
     red_g = tracks["cam_01#1"]["group"]
     for g in groups:

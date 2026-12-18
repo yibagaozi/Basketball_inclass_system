@@ -103,8 +103,11 @@ def _crop(bgr: np.ndarray, bbox: list[float]) -> np.ndarray | None:
 
 
 def extract(tl: dict[str, dict], files: dict[str, str], start: float, stride: int,
-            embedder: Any) -> tuple[dict[str, np.ndarray], dict[str, list]]:
-    """Read each video once (same frame timing as diag_identity) and embed sampled boxes."""
+            embedder: Any, samples: list | None = None) -> tuple[dict[str, np.ndarray], dict[str, list]]:
+    """Read each video once (same frame timing as diag_identity) and embed sampled boxes.
+
+    ``samples`` (optional) collects every embedded sample as (track key, t, box height, embedding).
+    """
     want: dict[str, dict[float, list]] = defaultdict(lambda: defaultdict(list))
     for k, d in tl.items():
         for t, bbox in _sample_obs(d["obs"]):
@@ -141,7 +144,10 @@ def extract(tl: dict[str, dict], files: dict[str, str], start: float, stride: in
                     crops[k].append((t, c))
                     e = embedder.embed(bgr, bbox)
                     if e is not None:
-                        embs[k].append(np.asarray(e, np.float32).reshape(-1))
+                        e = np.asarray(e, np.float32).reshape(-1)
+                        embs[k].append(e)
+                        if samples is not None:
+                            samples.append((k, t, float(bbox[3] - bbox[1]), e))
             if t > t_end + 1.0:
                 break
         cap.release()
@@ -282,10 +288,20 @@ def cmd_prepare(args: argparse.Namespace) -> None:
     tl = tracklets_from(load_records(tracks))
     print(f"[label] {len(tl)} 条轨迹，读取录像取样…", flush=True)
     t0 = time.time()
-    feats, crops = extract(tl, files, _parse_time(args.start), max(1, args.stride), create_body_embedder())
+    samples: list = []
+    feats, crops = extract(tl, files, _parse_time(args.start), max(1, args.stride), create_body_embedder(),
+                           samples=samples)
     groups = group_tracklets(sorted(tl), feats, tl, args.thr)
-    np.savez_compressed(out / "features.npz", keys=np.array(list(feats)), feats=np.stack(list(feats.values()))
-                        if feats else np.zeros((0, 512), np.float32))
+    dim = len(next(iter(feats.values()))) if feats else 512
+    np.savez_compressed(
+        out / "features.npz",
+        keys=np.array(list(feats)),
+        feats=np.stack(list(feats.values())) if feats else np.zeros((0, dim), np.float32),
+        s_keys=np.array([s[0] for s in samples]),
+        s_t=np.array([s[1] for s in samples], np.float32),
+        s_h=np.array([s[2] for s in samples], np.float32),
+        s_feats=np.stack([s[3] for s in samples]) if samples else np.zeros((0, dim), np.float32),
+    )
     cdir = out / "crops"
     cdir.mkdir(exist_ok=True)
     for k, cs in crops.items():
