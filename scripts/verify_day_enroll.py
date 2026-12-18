@@ -209,18 +209,35 @@ def _person_crop(path: Path) -> np.ndarray | None:
     img = cv2.imread(str(path)) if path.is_file() else None
     if img is None:
         return None
+    box = _green_box(img)
+    if box is None:
+        return img
     h, w = img.shape[:2]
-    b, g, r = cv2.split(img.astype(np.int16))
-    mask = (g > 200) & (r < 80) & (b < 80)
-    mask[:70, :] = False  # the student id is printed in green at the top left
-    ys, xs = np.nonzero(mask)
-    if len(xs) < 40:
-        return img
-    x1, x2, y1, y2 = xs.min(), xs.max(), ys.min(), ys.max()
-    if (x2 - x1) * (y2 - y1) > 0.8 * w * h:
-        return img
+    x1, y1, x2, y2 = box
     px, py = int(0.15 * (x2 - x1)), int(0.08 * (y2 - y1))
     return img[max(0, y1 - py):min(h, y2 + py), max(0, x1 - px):min(w, x2 + px)]
+
+
+def _green_box(img: np.ndarray) -> tuple[int, int, int, int] | None:
+    """The drawn box is a thin hollow rectangle; green clothing or the printed id is a filled blob."""
+    h, w = img.shape[:2]
+    b, g, r = cv2.split(img.astype(np.int16))
+    mask = ((g > 200) & (r < 80) & (b < 80)).astype(np.uint8)
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    best = None
+    for c in contours:
+        x, y, cw, ch = cv2.boundingRect(c)
+        if cw < 20 or ch < 40 or cw * ch > 0.9 * w * h:
+            continue
+        fill = float(mask[y:y + ch, x:x + cw].sum()) / (cw * ch)
+        if fill > 0.25:  # filled → not the outline
+            continue
+        if best is None or cw * ch > best[2] * best[3]:
+            best = (x, y, cw, ch)
+    if best is None:
+        return None
+    x, y, cw, ch = best
+    return x, y, x + cw, y + ch
 
 
 def _tile(img: np.ndarray | None, label: str, sub: str = "") -> np.ndarray:
