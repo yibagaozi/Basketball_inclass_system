@@ -297,3 +297,16 @@ def test_frame_pairs_interior_and_non_overlapping():
     assert [p[0] for p in mid] == ["cam_01#1", "cam_01#2"] and min(p[4] for p in mid) > 0.99
     assert {p[0] for p in edge} == {"cam_01#1", "cam_01#2", "cam_01#3"}  # #3 has too few samples for "mid"
     assert len(neg) == 1 and neg[0][2] == "cam_01#2"  # the overlapping pair is not a "different people" sample
+
+
+def test_frame_pairs_skip_hand_overs():
+    """Track #1 ends at t=4.0 as #2 starts on the same person at t=4.5 (one shared frame at 4.0, apart because the
+    person moved): samples at 3.6 / 4.5 are not two people. #3 is on screen with #1 at both times: a real pair."""
+    m = _load()
+    f = _unit(np.ones(4))
+    samples = {"cam_01#1": [(3.6, 200.0, f)], "cam_01#2": [(4.5, 200.0, f)], "cam_01#3": [(3.6, 200.0, f)]}
+    boxes = {"cam_01#1": {3.6: [100, 0, 150, 200], 4.0: [130, 0, 180, 200]},
+             "cam_01#2": {4.0: [300, 0, 350, 200], 4.5: [200, 0, 250, 200]},
+             "cam_01#3": {3.6: [500, 0, 550, 200]}}
+    _, _, neg = m.frame_pairs(samples, [("cam_01#1", "cam_01#2"), ("cam_01#1", "cam_01#3")], boxes)
+    assert [(p[0], p[2]) for p in neg] == [("cam_01#1", "cam_01#3")]

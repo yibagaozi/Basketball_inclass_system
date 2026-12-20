@@ -263,8 +263,10 @@ def frame_pairs(samples: dict[str, list], neg_pairs: list[tuple[str, str]],
     edge: first vs last sample of a long track. A track usually starts/ends at an occlusion, so these are
           its worst crops (kept only to show that effect).
     mid:  second vs second-to-last sample (interior frames, ≥ min_span/2 apart): same person, cleaner crops.
-    neg:  two tracks on screen together on one camera, closest samples ≤1 s apart whose boxes do not overlap
-          at all (overlapping boxes put the same front person in both crops).
+    neg:  two tracks on screen together on one camera, closest samples ≤1 s apart; both tracks must be on
+          screen at both sample times with boxes that do not overlap at all (overlapping boxes put the same
+          front person in both crops; a track that ends just as another starts on the same person is a
+          hand-over, not two people).
     """
     edge, mid, neg = [], [], []
     for k, v in samples.items():
@@ -280,8 +282,9 @@ def frame_pairs(samples: dict[str, list], neg_pairs: list[tuple[str, str]],
             if dt > 1.0:
                 break
             if boxes is not None:
-                ba, bb = boxes.get(a, {}).get(round(A[i][0], 2)), boxes.get(b, {}).get(round(B[j][0], 2))
-                if ba is None or bb is None or _overlap(ba, bb):
+                ba, bb = boxes.get(a, {}), boxes.get(b, {})
+                both = [(ba.get(round(t, 2)), bb.get(round(t, 2))) for t in {A[i][0], B[j][0]}]
+                if any(x is None or y is None or _overlap(x, y) for x, y in both):
                     continue
             neg.append((a, A[i][0], b, B[j][0], float(A[i][2] @ B[j][2])))
             break
@@ -372,7 +375,7 @@ def sanity(records: list[dict], s: dict, args: argparse.Namespace) -> dict[str, 
     scan = s.get("window_mean_persons")
     ratio = density / scan if scan else None
     issues = []
-    if ratio is not None and ratio < 0.25:
+    if ratio is not None and ratio < 0.15:  # misaligned runs measured 0.05–0.07; aligned ones 0.23–0.64
         issues.append(f"{cam} 每帧平均只有 {density:.1f} 人，而扫描该时段平均 {scan:.1f} 人：诊断读到的很可能不是这个时段"
                       "（录像索引损坏时会定位错位）。请用 --redo 重跑这堂课")
     if not records:
@@ -797,7 +800,8 @@ def findings(S: list[dict], M: dict[str, dict], X: dict[str, Any], J: dict | Non
     if life:
         out.append(f"**跟踪**：每分钟新建 {min(tpm):.0f}–{max(tpm):.0f} 条轨迹，轨迹寿命中位 {min(life):.1f}–{max(life):.1f} 秒，"
                    f"但 ≥10 秒的长轨迹覆盖了 {min(longs):.0%}–{max(longs):.0%} 的检测帧；“断开后 2 秒内原地重现”每分钟约 "
-                   f"{np.median(fpm):.1f} 次。短轨迹多但只占少量帧，跟踪本身不是主要瓶颈。")
+                   f"{np.median(fpm):.1f} 次。注意：轨迹长不等于跟踪对——长轨迹中途可能被别人接管，"
+                   "请看 pairs/*_hard_pos.jpg（同一条轨迹里最不像的两帧），若多为两个人，说明跟踪串人是主要问题之一。")
     fa1, tar, pos, neg = v("frame", "auc"), v("frame", "tar_far1"), v("frame", "pos_p50"), v("frame", "neg_p50")
     if fa1 and tar:
         ea = v("frame", "edge_auc")
