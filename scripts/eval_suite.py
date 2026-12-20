@@ -248,19 +248,69 @@ def load_samples(label: Path) -> dict[str, list[tuple[float, float, np.ndarray]]
     return out
 
 
-def frame_pairs(samples: dict[str, list], neg_pairs: list[tuple[str, str]], min_span: float = 4.0
-                ) -> tuple[np.ndarray, np.ndarray]:
-    """Single-frame ReID: first vs last sample of one long track (same person, unless the tracker switched)
-    against the closest-in-time samples of two tracks on screen together (different people)."""
-    pos = [float(v[0][2] @ v[-1][2]) for v in samples.values() if len(v) >= 2 and v[-1][0] - v[0][0] >= min_span]
-    neg = []
+Pair = tuple[str, float, str, float, float]  # (track a, t a, track b, t b, similarity)
+
+
+def _overlap(a: list[float], b: list[float]) -> bool:
+    return min(a[2], b[2]) > max(a[0], b[0]) and min(a[3], b[3]) > max(a[1], b[1])
+
+
+def frame_pairs(samples: dict[str, list], neg_pairs: list[tuple[str, str]],
+                boxes: dict[str, dict[float, list[float]]] | None = None, min_span: float = 4.0
+                ) -> tuple[list[Pair], list[Pair], list[Pair]]:
+    """Single-frame ReID pairs.
+
+    edge: first vs last sample of a long track. A track usually starts/ends at an occlusion, so these are
+          its worst crops (kept only to show that effect).
+    mid:  second vs second-to-last sample (interior frames, ≥ min_span/2 apart): same person, cleaner crops.
+    neg:  two tracks on screen together on one camera, closest samples ≤1 s apart whose boxes do not overlap
+          at all (overlapping boxes put the same front person in both crops).
+    """
+    edge, mid, neg = [], [], []
+    for k, v in samples.items():
+        if len(v) >= 2 and v[-1][0] - v[0][0] >= min_span:
+            edge.append((k, v[0][0], k, v[-1][0], float(v[0][2] @ v[-1][2])))
+        if len(v) >= 4 and v[-2][0] - v[1][0] >= min_span / 2:
+            mid.append((k, v[1][0], k, v[-2][0], float(v[1][2] @ v[-2][2])))
     for a, b in neg_pairs:
         A, B = samples.get(a), samples.get(b)
-        if A and B:
-            i, j = min(((i, j) for i in range(len(A)) for j in range(len(B))),
-                       key=lambda ij: abs(A[ij[0]][0] - B[ij[1]][0]))
-            neg.append(float(A[i][2] @ B[j][2]))
-    return np.array(pos), np.array(neg)
+        if not (A and B):
+            continue
+        for dt, i, j in sorted((abs(x[0] - y[0]), i, j) for i, x in enumerate(A) for j, y in enumerate(B)):
+            if dt > 1.0:
+                break
+            if boxes is not None:
+                ba, bb = boxes.get(a, {}).get(round(A[i][0], 2)), boxes.get(b, {}).get(round(B[j][0], 2))
+                if ba is None or bb is None or _overlap(ba, bb):
+                    continue
+            neg.append((a, A[i][0], b, B[j][0], float(A[i][2] @ B[j][2])))
+            break
+    return edge, mid, neg
+
+
+def _sim(pairs: list[Pair]) -> np.ndarray:
+    return np.array([p[4] for p in pairs], float)
+
+
+def pair_sheet(label: Path, pairs: list[Pair], path: Path, per_row: int = 4) -> bool:
+    """Crops of the given pairs side by side (from label_tracks' crops/), for a quick look."""
+    def crop(key: str, t: float):
+        hits = sorted((label / "crops").glob(f"{key.replace('#', '_')}_*_{t:.2f}.jpg"))
+        return cv2.imread(str(hits[0])) if hits else None
+
+    cells = []
+    for a, ta, b, tb, sim in pairs:
+        cells.append(np.hstack([_tile(crop(a, ta), f"{a.replace('cam_', 'c')} {_mmss(ta)}", f"{sim:.2f}"),
+                                _tile(crop(b, tb), f"{b.replace('cam_', 'c')} {_mmss(tb)}", ""),
+                                np.full((TILE_H + 32, 10, 3), 255, np.uint8)]))
+    if not cells:
+        return False
+    while len(cells) % per_row:
+        cells.append(np.full_like(cells[0], 255))
+    rows = [np.hstack(cells[i:i + per_row]) for i in range(0, len(cells), per_row)]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(path), np.vstack(rows))
+    return True
 
 
 def load_groups(label: Path) -> dict[str, str]:
@@ -376,7 +426,7 @@ def agreement(records: list[dict], groups: dict[str, str], min_share: float = 0.
     }
 
 
-def session_metrics(s: dict, args: argparse.Namespace) -> dict[str, Any]:
+def session_metrics(s: dict, args: argparse.Namespace, out: Path | None = None) -> dict[str, Any]:
     lt, vde, re_ = _script("label_tracks"), _script("verify_day_enroll"), _script("reid_eval")
     tracks = _diag_dir(s["run"]) / "tracks.jsonl"
     label = _label_dir(s["run"])
@@ -402,12 +452,22 @@ def session_metrics(s: dict, args: argparse.Namespace) -> dict[str, Any]:
     frag = fragment_pairs(tl)
     neg = cooccur_pairs(tl)
     samples = load_samples(label)
-    sp, sn = frame_pairs(samples, neg)
+    boxes = {k: {round(t, 2): bb for t, bb in d["obs"]} for k, d in tl.items()}
+    edge, mid, negp = frame_pairs(samples, neg, boxes)
+    sp, sn, se = _sim(mid), _sim(negp), _sim(edge)
     # fragment pairs at the same level as the negatives: last frame of A vs first frame of B
     # (comparing track means instead favours long tracks, whose averaged features all look alike)
     fs = np.array([float(samples[a][-1][2] @ samples[b][0][2]) for a, b in frag if samples.get(a) and samples.get(b)])
     ver = re_.verification(fs, sn) if len(fs) and len(sn) else {}
     fver = re_.verification(sp, sn) if len(sp) and len(sn) else {}
+    ever = re_.verification(se, sn) if len(se) and len(sn) else {}
+    sheets = {}
+    if out is not None:
+        for name, pairs in (("hard_neg", sorted(negp, key=lambda p: -p[4])[:12]),
+                            ("hard_pos", sorted(mid, key=lambda p: p[4])[:12])):
+            f = out / f"{s['short']}_{name}.jpg"
+            if pair_sheet(label, pairs, f):
+                sheets[name] = f.name
     sw, sw_tracks = id_switches(records)
     life_all = [d["t1"] - d["t0"] for d in tl.values()]
 
@@ -434,7 +494,9 @@ def session_metrics(s: dict, args: argparse.Namespace) -> dict[str, Any]:
                  "n_frag": int(len(fs)), "n_neg": int(len(sn))},
         "frame": {"n_pos": int(len(sp)), "n_neg": int(len(sn)), "auc": fver.get("auc"), "eer": fver.get("eer"),
                   "pos_p10": fver.get("pos_p10"), "pos_p50": fver.get("pos_p50"), "neg_p50": fver.get("neg_p50"),
-                  "neg_p99": fver.get("neg_p99"), "tar_far1": fver.get("tar_far1"), "tar_far5": fver.get("tar_far5")},
+                  "neg_p99": fver.get("neg_p99"), "tar_far1": fver.get("tar_far1"), "tar_far5": fver.get("tar_far5"),
+                  "edge_n": int(len(se)), "edge_auc": ever.get("auc"), "edge_p50": ever.get("pos_p50")},
+        "pair_sheets": sheets,
         "system": sys_m,
         "switches": sw, "switches_per_min": sw / minutes, "tracks_with_switch": sw_tracks,
         "group_counts": group_counts,
@@ -738,10 +800,13 @@ def findings(S: list[dict], M: dict[str, dict], X: dict[str, Any], J: dict | Non
                    f"{np.median(fpm):.1f} 次。短轨迹多但只占少量帧，跟踪本身不是主要瓶颈。")
     fa1, tar, pos, neg = v("frame", "auc"), v("frame", "tar_far1"), v("frame", "pos_p50"), v("frame", "neg_p50")
     if fa1 and tar:
-        out.append(f"**单帧身体特征能否区分人**：同一条轨迹首尾两帧 vs 同框两人，AUC {min(fa1):.2f}–{max(fa1):.2f}"
+        ea = v("frame", "edge_auc")
+        out.append(f"**单帧身体特征能否区分人**：同一条轨迹中段两帧 vs 同框（不重叠）的两人，AUC {min(fa1):.2f}–{max(fa1):.2f}"
                    f"（0.5 为随机）；相似度中位 同一人 {np.median(pos):.2f} / 不同人 {np.median(neg):.2f}；"
                    f"只允许 1% 误认时能认出的比例 {min(tar):.0%}–{max(tar):.0%}。"
-                   + ("单帧身体特征几乎没有区分能力。" if max(fa1) < 0.7 else ""))
+                   + (f"换成轨迹首尾两帧时 AUC {min(ea):.2f}–{max(ea):.2f}，轨迹开始/结束处的截图质量明显更差。"
+                      if ea and np.median(ea) < np.median(fa1) - 0.05 else "")
+                   + ("单帧身体特征区分能力很弱。" if max(fa1) < 0.7 else ""))
     aucs = v("reid", "auc")
     if aucs:
         out.append(f"**断轨接续**：断轨前后（前段最后一帧 vs 后段第一帧）vs 同框两人，AUC {min(aucs):.2f}–{max(aucs):.2f}。")
@@ -857,31 +922,42 @@ def build_report(suite: Path, cfg: dict, S: list[dict], M: dict, X: dict, W: dic
     head = ["指标"] + labs
     R = lambda k, f="{:.2f}": [_pct(M[s["short"]]["reid"].get(k), f) for s in S]  # noqa: E731
     Fm = lambda k, f="{:.2f}": [_pct(M[s["short"]]["frame"].get(k), f) for s in S]  # noqa: E731
-    rows = [["样本对数：同轨迹首尾 / 断轨前后 / 同框异人"] + [
-                f"{M[s['short']]['frame']['n_pos']} / {M[s['short']]['reid']['n_frag']} / {M[s['short']]['frame']['n_neg']}"
-                for s in S],
-            ["AUC：同轨迹首尾 vs 同框异人"] + Fm("auc", "{:.3f}"),
+    rows = [["样本对数：同轨迹中段 / 同轨迹首尾 / 断轨前后 / 同框异人（不重叠）"] + [
+                f"{M[s['short']]['frame']['n_pos']} / {M[s['short']]['frame'].get('edge_n', '-')} / "
+                f"{M[s['short']]['reid']['n_frag']} / {M[s['short']]['frame']['n_neg']}" for s in S],
+            ["AUC：同轨迹中段 vs 同框异人"] + Fm("auc", "{:.3f}"),
+            ["AUC：同轨迹首尾 vs 同框异人"] + Fm("edge_auc", "{:.3f}"),
             ["AUC：断轨前后 vs 同框异人"] + R("auc", "{:.3f}"),
-            ["等错误率（同轨迹首尾）"] + Fm("eer", "{:.1%}"),
-            ["相似度中位：同轨迹首尾 / 断轨前后 / 同框异人"] + [
-                f"{_pct(M[s['short']]['frame'].get('pos_p50'), '{:.2f}')} / {_pct(M[s['short']]['reid'].get('frag_sim_p50'), '{:.2f}')}"
+            ["等错误率（同轨迹中段）"] + Fm("eer", "{:.1%}"),
+            ["相似度中位：同轨迹中段 / 首尾 / 断轨前后 / 同框异人"] + [
+                f"{_pct(M[s['short']]['frame'].get('pos_p50'), '{:.2f}')} / {_pct(M[s['short']]['frame'].get('edge_p50'), '{:.2f}')}"
+                f" / {_pct(M[s['short']]['reid'].get('frag_sim_p50'), '{:.2f}')}"
                 f" / {_pct(M[s['short']]['frame'].get('neg_p50'), '{:.2f}')}" for s in S],
             ["同框异人 p99 / 最高"] + [f"{_pct(M[s['short']]['reid'].get('neg_sim_p99'), '{:.2f}')} / "
                                    f"{_pct(M[s['short']]['reid'].get('neg_sim_max'), '{:.2f}')}" for s in S],
-            ["只允许 1% / 5% 误认时能认出（同轨迹首尾）"] + [f"{_pct(M[s['short']]['frame'].get('tar_far1'))} / "
+            ["只允许 1% / 5% 误认时能认出（同轨迹中段）"] + [f"{_pct(M[s['short']]['frame'].get('tar_far1'))} / "
                                                    f"{_pct(M[s['short']]['frame'].get('tar_far5'))}" for s in S],
             ["断轨前后高于异人 p99 的比例"] + R("frag_above_neg_p99", "{:.0%}")]
     rows += [[f"外观组数（阈值 {t}，≥{cfg['min_group_frames']} 帧）"] + [str(M[s["short"]]["group_counts"][t]) for s in S]
              for t in M[S[0]["short"]]["group_counts"]]
     chart = _svg_bars("单帧相似度中位：同一人 vs 同框的另一个人", labs, {
-        "同轨迹首尾": [M[s["short"]]["frame"].get("pos_p50") for s in S],
+        "同轨迹中段": [M[s["short"]]["frame"].get("pos_p50") for s in S],
+        "同轨迹首尾": [M[s["short"]]["frame"].get("edge_p50") for s in S],
         "断轨前后": [M[s["short"]]["reid"].get("frag_sim_p50") for s in S],
         "同框异人": [M[s["short"]]["frame"].get("neg_p50") for s in S]})
-    note = ("<p>全部是单帧对单帧：同一条长轨迹的第一帧 vs 最后一帧（≥4 秒，中间可能转身、跑动）；断轨前后是前一段最后一帧 vs "
-            "后一段第一帧；同框异人是同一机位同时出现的两个人在最接近时刻的两帧。AUC 0.5 等于随机，1.0 为完美区分。</p>"
+    sheets = "".join(f'<figure><img src="pairs/{M[s["short"]]["pair_sheets"][k]}" loading="lazy"><figcaption>{lab}：{t}'
+                     "</figcaption></figure>" for s, lab in zip(S, labs)
+                     for k, t in (("hard_neg", "最像的同框异人（若其实是同一个人，说明“异人”样本混进了重复框）"),
+                                  ("hard_pos", "最不像的同轨迹中段两帧（若是两个人，说明轨迹中途换了人）"))
+                     if M[s["short"]].get("pair_sheets", {}).get(k))
+    note = ("<p>全部是单帧对单帧。同轨迹中段：一条 ≥4 秒的轨迹里第 2 个和倒数第 2 个采样帧（同一个人）。同轨迹首尾：第一帧 vs "
+            "最后一帧——轨迹多在遮挡时开始/结束，这两帧质量最差，只用来对比。断轨前后：前一段最后一帧 vs 后一段第一帧。"
+            "同框异人：同一机位同时出现、且框完全不重叠的两个人在最接近时刻（≤1 秒）的两帧。AUC 0.5 等于随机，1.0 为完美区分。</p>"
             f"<p>班级约 {cfg['class_size']} 人。外观组数在某个阈值附近接近班级人数，说明身体特征能把这堂课的人分开；"
             "组数远多于人数是一个人被拆散，远少于人数是多人被并成一组。</p>")
-    sec.append(("4. 单堂课：重识别模型（无需标注的代理指标）", chart + note + table(head, rows), md_table(head, rows)))
+    sec.append(("4. 单堂课：重识别模型（无需标注的代理指标）",
+                chart + note + table(head, rows) + (f'<h3>难例截图</h3><div class="tl">{sheets}</div>' if sheets else ""),
+                md_table(head, rows)))
 
     if X.get("pairs"):
         shorts = [s["short"] for s in S if s["short"] in X["groups"]]
@@ -1005,7 +1081,7 @@ def _json_safe(o: Any) -> Any:
 def analyse(suite: Path, cfg: dict, sessions: list[dict]) -> Path:
     args = argparse.Namespace(**cfg)
     print("[suite] 分析单堂课…", flush=True)
-    M = {s["short"]: session_metrics(s, args) for s in sessions}
+    M = {s["short"]: session_metrics(s, args, suite / "pairs") for s in sessions}
     for s in sessions:
         for msg in M[s["short"]]["check"]["issues"]:
             print(f"[suite] ⚠ {s['date']} {s['short']}: {msg}", flush=True)

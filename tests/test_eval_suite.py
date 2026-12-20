@@ -131,7 +131,7 @@ def _session(data: Path, root: Path, sid: str, ts: str, drift: int, run: str):
     (lab / "crops").mkdir(parents=True)
     s_keys, s_t, s_f = [], [], []
     for k, f in zip(keys, feats):
-        for t in (obs[k][0][0], obs[k][-1][0]):
+        for t in [obs[k][i][0] for i in np.linspace(0, len(obs[k]) - 1, 6).round().astype(int)]:
             s_keys.append(k)
             s_t.append(t)
             s_f.append(_unit(f + 0.03 * rng.standard_normal(64)))
@@ -281,3 +281,19 @@ def test_flagged_session_is_excluded_and_redo_deletes(tmp_path, monkeypatch):
     assert deleted == [True, True]
     assert len(calls) == 2 and "diag_identity.py" in calls[0][1] and "label_tracks.py" in calls[1][1]
     assert (data / "outputs" / "diag" / "t2_aaaa1111" / "tracks.jsonl").is_file()  # others untouched
+
+
+def test_frame_pairs_interior_and_non_overlapping():
+    m = _load()
+    e = [_unit(np.eye(4)[i] + 0.01) for i in range(4)]
+    bad = _unit(np.ones(4))  # an occluded boundary crop: looks like everybody
+    samples = {"cam_01#1": [(t, 200.0, f) for t, f in [(0, bad), (2, e[0]), (4, e[0]), (6, e[0]), (8, bad)]],
+               "cam_01#2": [(t, 200.0, e[1]) for t in (0, 2, 4, 6, 8)],
+               "cam_01#3": [(t, 200.0, e[0]) for t in (0, 4, 8)]}  # stands on top of #1
+    boxes = {"cam_01#1": {t: [100, 0, 150, 200] for t in (0, 2, 4, 6, 8)},
+             "cam_01#2": {t: [400, 0, 450, 200] for t in (0, 2, 4, 6, 8)},
+             "cam_01#3": {t: [120, 0, 170, 200] for t in (0, 4, 8)}}
+    edge, mid, neg = m.frame_pairs(samples, [("cam_01#1", "cam_01#2"), ("cam_01#1", "cam_01#3")], boxes)
+    assert [p[0] for p in mid] == ["cam_01#1", "cam_01#2"] and min(p[4] for p in mid) > 0.99
+    assert {p[0] for p in edge} == {"cam_01#1", "cam_01#2", "cam_01#3"}  # #3 has too few samples for "mid"
+    assert len(neg) == 1 and neg[0][2] == "cam_01#2"  # the overlapping pair is not a "different people" sample
