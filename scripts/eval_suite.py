@@ -198,8 +198,14 @@ def run_session(s: dict, args: argparse.Namespace, suite: Path) -> dict:
     # window
     start_map = dict(x.split("=", 1) for x in (args.start or []))
     start_txt = next((v for k, v in start_map.items() if s["id"].startswith(k)), None)
+    end_map = dict(x.split("=", 1) for x in (getattr(args, "end", None) or []))
+    end_txt = next((v for k, v in end_map.items() if s["id"].startswith(k)), None)
+    full = bool(getattr(args, "full", False))
     act_path = sdir / "activity.json"
-    if start_txt is not None:
+    if full:  # whole class read from the first frame: no seeking, no window to pick
+        s["start"] = _parse_time(start_txt) if start_txt is not None else 0.0
+        s["window_mean_persons"], s["window_source"] = None, "full"
+    elif start_txt is not None:
         s["start"], s["window_mean_persons"], s["window_source"] = _parse_time(start_txt), None, "manual"
     elif act_path.is_file():
         s.update(json.loads(act_path.read_text(encoding="utf-8"))["window"])
@@ -211,14 +217,22 @@ def run_session(s: dict, args: argparse.Namespace, suite: Path) -> dict:
         win = {"start": start, "window_mean_persons": mean, "window_source": f"auto({cam})"}
         act_path.write_text(json.dumps({"cam": cam, "curve": curve, "window": win}), encoding="utf-8")
         s.update(win)
-    s["duration"] = args.duration
+    if full:
+        dur = max(0.0, _parse_time(end_txt) - s["start"]) if end_txt is not None else 0.0  # 0 = to the end
+    else:
+        dur = args.duration
+    s["duration"] = dur
     cams = [a for c in CAMS if c in s["files"] for a in (f"--{c}", s["files"][c])]
     start_arg = ["--start", str(s["start"])]
     if not (_diag_dir(run) / "report.md").is_file():
-        print(f"[suite] {s['short']} 身份诊断 {_mmss(s['start'])} 起 {args.duration:.0f} 秒", flush=True)
+        span = f"{dur:.0f} 秒" if dur > 0 else "到录像结尾"
+        print(f"[suite] {s['short']} 身份诊断 {_mmss(s['start'])} 起 {span}", flush=True)
         _run([sys.executable, str(ROOT / "scripts" / "diag_identity.py"), "--gallery-session", args.gallery,
-              "--name", run, *cams, *start_arg, "--duration", str(args.duration)]
+              "--name", run, *cams, *start_arg, "--duration", str(dur)]
              + ([] if args.video else ["--no-video"]))
+    meta = _diag_dir(run) / "run.json"
+    if meta.is_file():  # the span actually covered (a recording can be shorter than asked, or read to its end)
+        s["duration"] = float(json.loads(meta.read_text(encoding="utf-8"))["duration"]) or s["duration"]
     if not (_label_dir(run) / "features.npz").is_file():
         print(f"[suite] {s['short']} 外观分组", flush=True)
         _run([sys.executable, str(ROOT / "scripts" / "label_tracks.py"), "prepare", "--run", run,
@@ -398,6 +412,55 @@ def id_switches(records: list[dict]) -> tuple[int, int]:
     return sw, tracks
 
 
+def segments(records: list[dict], start: float, duration: float, fps: float, seg: float = 300.0
+             ) -> list[dict[str, Any]]:
+    """The class in seg-second slices: how busy it is and how identity behaves, to see how much a 5-minute
+    window depends on which part of the class it was taken from."""
+    if duration <= 0 or seg <= 0:
+        return []
+    n = max(1, int(np.ceil(duration / seg - 1e-6)))
+    cams = {r["cam"] for r in records} or {"cam_03"}
+    first: dict[tuple, float] = {}
+    seq: dict[tuple, list[tuple[float, str]]] = defaultdict(list)
+    by: list[list[dict]] = [[] for _ in range(n)]
+    for r in records:
+        t = float(r["t"])
+        key = (r["cam"], r["track_id"])
+        first[key] = min(first.get(key, t), t)
+        if r.get("student_id"):
+            seq[key].append((t, r["student_id"]))
+        i = int((t - start) // seg)
+        if 0 <= i < n:
+            by[i].append(r)
+    switch_t = []
+    for obs in seq.values():
+        obs.sort()
+        switch_t += [tb for (_, a), (tb, b) in zip(obs, obs[1:]) if a != b]
+    starts = np.array(sorted(first.values()))
+    switch_t = np.array(sorted(switch_t))
+    rows = []
+    for i, rs in enumerate(by):
+        t0 = start + i * seg
+        t1 = min(start + duration, t0 + seg)
+        if t1 - t0 < min(60.0, seg / 2) and rows:  # a short tail: too few frames to say anything
+            continue
+        minutes = (t1 - t0) / 60.0
+        ident = [r for r in rs if r.get("student_id")]
+        conf = Counter(r.get("confidence") for r in ident)
+        cand = [r["candidates"] for r in rs if len(r.get("candidates") or []) >= 2]
+        rows.append({
+            "t0": t0, "t1": t1,
+            "persons_per_frame": len(rs) / max(1.0, (t1 - t0) * fps * len(cams)),
+            "new_tracks_per_min": int(((starts >= t0) & (starts < t1)).sum()) / minutes,
+            "switches_per_min": int(((switch_t >= t0) & (switch_t < t1)).sum()) / minutes,
+            "identified": len(ident) / len(rs) if rs else None,
+            "high": conf["high"] / len(ident) if ident else None,
+            "sticky": conf["sticky"] / len(ident) if ident else None,
+            "near_tie": float(np.mean([c[0]["score"] - c[1]["score"] < 0.03 for c in cand])) if cand else None,
+        })
+    return rows
+
+
 def agreement(records: list[dict], groups: dict[str, str], min_share: float = 0.10) -> dict[str, Any]:
     """System student ids vs appearance groups (both unverified: disagreement marks places to check)."""
     g_sid: dict[str, Counter] = defaultdict(Counter)
@@ -477,13 +540,14 @@ def session_metrics(s: dict, args: argparse.Namespace, out: Path | None = None) 
     # how many people does ReID see at different thresholds
     keys = sorted(k for k in tl if k in feats)
     group_counts = {}
+    by_thr = lt.group_tracklets_multi(keys, feats, tl, THRS)
     for thr in THRS:
-        g = lt.group_tracklets(keys, feats, tl, thr)
+        g = by_thr[thr]
         sizes = Counter()
         for k, gi in g.items():
             sizes[gi] += len(tl[k]["obs"])
         group_counts[f"{thr:.2f}"] = sum(1 for v in sizes.values() if v >= args.min_group_frames)
-    sys_m = vde.tracks_metrics(tracks)
+    sys_m = vde.tracks_metrics(records)
     check = sanity(records, s, args)
     return {
         "check": check, "ok": not check["issues"],
@@ -504,6 +568,8 @@ def session_metrics(s: dict, args: argparse.Namespace, out: Path | None = None) 
         "switches": sw, "switches_per_min": sw / minutes, "tracks_with_switch": sw_tracks,
         "group_counts": group_counts,
         "agreement": agreement(records, groups),
+        "segments": segments(records, float(s["start"]), float(s["duration"]), check["fps"],
+                             float(getattr(args, "segment", 300.0) or 300.0)),
     }
 
 
@@ -802,6 +868,19 @@ def findings(S: list[dict], M: dict[str, dict], X: dict[str, Any], J: dict | Non
                    f"但 ≥10 秒的长轨迹覆盖了 {min(longs):.0%}–{max(longs):.0%} 的检测帧；“断开后 2 秒内原地重现”每分钟约 "
                    f"{np.median(fpm):.1f} 次。注意：轨迹长不等于跟踪对——长轨迹中途可能被别人接管，"
                    "请看 pairs/*_hard_pos.jpg（同一条轨迹里最不像的两帧），若多为两个人，说明跟踪串人是主要问题之一。")
+    seg = [r for s in S for r in (M[s["short"]].get("segments") or [])
+           if len(M[s["short"]].get("segments") or []) >= 2 and r["persons_per_frame"] > 0]
+    if len(seg) >= 6:
+        seg.sort(key=lambda r: r["persons_per_frame"])
+        third = len(seg) // 3
+        lo, hi = seg[:third], seg[-third:]
+        sw = [r["switches_per_min"] for r in seg]
+        st = [r["sticky"] for r in seg if r["sticky"] is not None]
+        out.append(f"**随时间变化**：各时段换学号每分钟 {min(sw):.1f}–{max(sw):.1f} 次"
+                   + (f"、沿用身份 {min(st):.0%}–{max(st):.0%}" if st else "")
+                   + f"；人最多的三分之一时段（每帧每机位 ≥{hi[0]['persons_per_frame']:.1f} 人）换学号中位 "
+                   f"{np.median([r['switches_per_min'] for r in hi]):.1f} 次/分钟，人最少的三分之一 "
+                   f"{np.median([r['switches_per_min'] for r in lo]):.1f} 次/分钟。只取 5 分钟评测时，取在哪一段会明显影响结论。")
     fa1, tar, pos, neg = v("frame", "auc"), v("frame", "tar_far1"), v("frame", "pos_p50"), v("frame", "neg_p50")
     if fa1 and tar:
         ea = v("frame", "edge_auc")
@@ -900,6 +979,24 @@ def build_report(suite: Path, cfg: dict, S: list[dict], M: dict, X: dict, W: dic
                       {"轨迹/分钟": [M[s["short"]]["tracks_per_min"] for s in S],
                        "断轨重现/分钟": [M[s["short"]]["frag_per_min"] for s in S]}, "{:.0f}")
     sec.append(("2. 单堂课：跟踪", chart + table(head, rows), md_table(head, rows)))
+
+    seg_html, seg_md = "", ""
+    head = ["时段", "每帧每机位人数", "新轨迹/分钟", "换学号/分钟", "有学号", "high", "沿用 sticky", "前两名打平"]
+    for s, lab in zip(S, labs):
+        sg = M[s["short"]].get("segments") or []
+        if len(sg) < 2:
+            continue
+        rows = [[f"{_mmss(r['t0'])}–{_mmss(r['t1'])}", f"{r['persons_per_frame']:.1f}", f"{r['new_tracks_per_min']:.0f}",
+                 f"{r['switches_per_min']:.1f}", _pct(r["identified"]), _pct(r["high"], "{:.1%}"), _pct(r["sticky"]),
+                 _pct(r["near_tie"])] for r in sg]
+        chart = _svg_bars(f"{lab}：随时间变化", [_mmss(r["t0"]) for r in sg],
+                          {"每帧每机位人数": [r["persons_per_frame"] for r in sg],
+                           "换学号/分钟 ÷10": [r["switches_per_min"] / 10 for r in sg]}, "{:.1f}")
+        seg_html += f"<h3>{lab}</h3>" + chart + table(head, rows)
+        seg_md += f"\n\n**{lab}**\n\n" + md_table(head, rows)
+    if seg_html:
+        sec.append(("2b. 单堂课：随时间变化", "<p>整堂课按时段切开：看人数多少、身份是否稳定随上课阶段怎么变，"
+                    "以及只取 5 分钟时，取在哪一段对结果影响有多大。</p>" + seg_html, seg_md.strip()))
 
     keys = ["top1_body_p50", "top1_face_p90", "near_tie_lt_0.03", "high", "medium", "sticky",
             "assigned_eq_top1", "fresh_eq_body_best", "top3_color_spread_p50", "hub_top1_share", "hub_sid"]
@@ -1019,7 +1116,7 @@ figcaption,.mut{color:var(--mut);font-size:12px}h2{border-bottom:1px solid var(-
 """
     title = f"人物追踪与跨课次识别评测 · {cfg['name']}"
     meta = (f"<p class='mut'>生成于 {time.strftime('%Y-%m-%d %H:%M')} · 注册库 {cfg['gallery']} · 每堂课 "
-            f"{cfg['duration']:.0f} 秒 · 班级约 {cfg['class_size']} 人 · 身体特征模型权重检查：{_weight_text(W)}</p>")
+            f"{'整堂课（从第一帧读到结尾）' if cfg.get('full') else str(round(cfg['duration'])) + ' 秒'} · 班级约 {cfg['class_size']} 人 · 身体特征模型权重检查：{_weight_text(W)}</p>")
     page = (f"<!doctype html><html lang='zh'><head><meta charset='utf-8'><meta name='viewport' "
             f"content='width=device-width,initial-scale=1'><title>{html.escape(title)}</title><style>{css}</style></head>"
             f"<body><h1>{html.escape(title)}</h1>{meta}"
@@ -1148,6 +1245,10 @@ def main() -> None:
     r.add_argument("--min-group-frames", type=int, default=150, help="外观组至少多少帧才算一个人（默认 150）")
     r.add_argument("--anchor", default=None, help="跨课次对照图的基准课（默认最近一堂）")
     r.add_argument("--video", action="store_true", help="诊断时输出带框标注视频（更慢、更占空间）")
+    r.add_argument("--full", action="store_true",
+                   help="整堂课：每堂课从第一帧读到结尾（不选时段、不跳转；适合夜间跑），--start / --end 可截掉头尾")
+    r.add_argument("--end", nargs="*", default=None, help="配合 --full，指定结束时间，如 c95a3958=40:00（注册环节之前）")
+    r.add_argument("--segment", type=float, default=300.0, help="随时间变化表的分段长度（秒，默认 300）")
     r.add_argument("--redo", nargs="*", default=None,
                    help="这些课的诊断和外观分组删掉重做（保留已选的时段），如 --redo 6cb8f2bb 1d8bd393")
     r.set_defaults(func=cmd_run)

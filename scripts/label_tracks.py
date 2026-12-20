@@ -166,38 +166,67 @@ def extract(tl: dict[str, dict], files: dict[str, str], start: float, stride: in
 def group_tracklets(keys: list[str], feats: dict[str, np.ndarray], tl: dict[str, dict],
                     thr: float) -> dict[str, int]:
     """Average-linkage clustering; two tracks seen at the same time on the same camera never merge."""
+    return group_tracklets_multi(keys, feats, tl, [thr])[thr]
+
+
+def group_tracklets_multi(keys: list[str], feats: dict[str, np.ndarray], tl: dict[str, dict],
+                          thrs: list[float]) -> dict[float, dict[str, int]]:
+    """group_tracklets at several thresholds from one clustering run.
+
+    Greedy average linkage: repeatedly merge the most similar pair of groups until the best similarity drops
+    below the threshold. A higher threshold stops the same merge sequence earlier, so one run down to the lowest
+    threshold gives every threshold. Each row keeps its best partner, so a merge costs O(n) instead of a full
+    n×n scan (a whole class has thousands of tracks).
+    """
     keys = [k for k in keys if k in feats]
     n = len(keys)
     if n == 0:
-        return {}
+        return {t: {} for t in thrs}
     X = np.stack([feats[k] for k in keys])
     S = X @ X.T
-    cannot = np.zeros((n, n), bool)
-    for i in range(n):
-        a = tl[keys[i]]
-        for j in range(i + 1, n):
-            b = tl[keys[j]]
-            if a["cam"] == b["cam"] and min(a["t1"], b["t1"]) - max(a["t0"], b["t0"]) > 0.3:
-                cannot[i, j] = cannot[j, i] = True
-    size = np.ones(n)
-    alive = np.ones(n, bool)
-    members = {i: [i] for i in range(n)}
+    cam = np.array([tl[k]["cam"] for k in keys])
+    t0 = np.array([tl[k]["t0"] for k in keys], float)
+    t1 = np.array([tl[k]["t1"] for k in keys], float)
+    overlap = np.minimum(t1[:, None], t1[None, :]) - np.maximum(t0[:, None], t0[None, :])
+    S[(cam[:, None] == cam[None, :]) & (overlap > 0.3)] = -np.inf  # seen together: never the same person
     np.fill_diagonal(S, -np.inf)
+    size = np.ones(n)
+    best = S.max(1)
+    arg = S.argmax(1)
+    stop = min(thrs)
+    merges: list[tuple[int, int, float]] = []
     while True:
-        M = np.where(cannot | ~alive[None, :] | ~alive[:, None], -np.inf, S)
-        i, j = np.unravel_index(int(np.argmax(M)), M.shape)
-        if not np.isfinite(M[i, j]) or M[i, j] < thr:
+        i = int(np.argmax(best))
+        v = float(best[i])
+        if not np.isfinite(v) or v < stop:
             break
-        S[i, :] = (size[i] * S[i, :] + size[j] * S[j, :]) / (size[i] + size[j])
-        S[:, i] = S[i, :]
+        j = int(arg[i])
+        merges.append((i, j, v))
+        row = (size[i] * S[i] + size[j] * S[j]) / (size[i] + size[j])  # -inf (never merge) stays -inf
+        S[i], S[:, i] = row, row
         S[i, i] = -np.inf
-        cannot[i, :] |= cannot[j, :]
-        cannot[:, i] = cannot[i, :]
+        S[j], S[:, j] = -np.inf, -np.inf
         size[i] += size[j]
-        alive[j] = False
-        members[i] += members.pop(j)
-    order = sorted(members.values(), key=lambda m: -sum(len(tl[keys[x]]["obs"]) for x in m))
-    return {keys[x]: g for g, m in enumerate(order) for x in m}
+        best[j] = -np.inf
+        best[i], arg[i] = S[i].max(), S[i].argmax()
+        stale = np.flatnonzero(((arg == i) | (arg == j)) & np.isfinite(best))
+        stale = stale[stale != i]
+        for k in stale:
+            best[k], arg[k] = S[k].max(), S[k].argmax()
+        col = S[:, i]
+        up = (col > best) | ((col == best) & (i < arg) & np.isfinite(col))
+        up[i] = False
+        best[up], arg[up] = col[up], i
+    out = {}
+    for thr in thrs:
+        members = {x: [x] for x in range(n)}
+        for i, j, v in merges:
+            if v < thr:
+                break
+            members[i] += members.pop(j)
+        order = sorted(members.values(), key=lambda m: -sum(len(tl[keys[x]]["obs"]) for x in m))
+        out[thr] = {keys[x]: g for g, m in enumerate(order) for x in m}
+    return out
 
 
 def _write_groups(out: Path, tl: dict[str, dict], groups: dict[str, int], crops: dict[str, list]) -> None:

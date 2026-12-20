@@ -299,7 +299,7 @@ def main() -> None:
     for cam in POSE_CAMS:
         ap.add_argument(f"--{cam}", default=None)
     ap.add_argument("--start", default=None, help="从录像的这个时间开始，如 40:00")
-    ap.add_argument("--duration", type=float, default=300.0, help="处理多少秒（默认 300）")
+    ap.add_argument("--duration", type=float, default=300.0, help="处理多少秒（默认 300；0 = 一直到录像结尾）")
     ap.add_argument("--stride", type=int, default=1, help="每 N 帧处理一帧（默认 1，与直播一致）")
     ap.add_argument("--no-video", action="store_true", help="不输出标注视频（更快、更省空间）")
     ap.add_argument("--seek", choices=["decode", "msec"], default="decode",
@@ -343,8 +343,19 @@ def main() -> None:
     out = DATA / "outputs" / "diag" / name
     diag = Diagnosis(out, args.gallery_session, names, video_width=args.video_width,
                      fps=fps / stride, write_video=not args.no_video)
-    n_steps = int(args.duration * fps / stride)
+    to_end = args.duration <= 0
+    if to_end:  # whole recording: stop when every camera runs out; the frame count is only for the ETA
+        counts = [c.get(cv2.CAP_PROP_FRAME_COUNT) or 0 for c in caps.values()]
+        est = max(counts) / fps - start if max(counts) > 0 else 0.0
+        n_steps = 10 ** 9
+        print(f"[diag] 处理到录像结尾（估计 {_mmss(max(est, 0.0))}）", flush=True)
+    else:
+        est = args.duration
+        n_steps = int(args.duration * fps / stride)
+    est_steps = max(1, int(est * fps / stride))
     t_begin = time.time()
+    k = -1
+    t_last = start
     for k in range(n_steps):
         t_sec = start + k * stride / fps
         alive = False
@@ -359,17 +370,22 @@ def main() -> None:
             diag.add_frame(cam, t_sec, bgr, _track_records(per._tracker(cam)))
         if not alive:
             break
-        if k % max(1, int(10 * fps / stride)) == 0:
-            done = (k + 1) / n_steps
+        t_last = t_sec
+        if k % max(1, int((60 if to_end else 10) * fps / stride)) == 0:
+            done = min(1.0, (k + 1) / est_steps)
             el = time.time() - t_begin
-            print(f"[diag] {_mmss(t_sec)}  {done:5.1%}  已用 {el:.0f}s  预计还需 {el / done - el:.0f}s", flush=True)
+            print(f"[diag] {_mmss(t_sec)}  {done:5.1%}  已用 {el:.0f}s  预计还需 {max(0.0, el / done - el):.0f}s",
+                  flush=True)
     for cap in caps.values():
         cap.release()
     report = diag.close(students, {
         "注册库": f"{args.gallery_session}（{len(students)} 人）",
         "录像": "；".join(f"{c}={Path(f).name}" for c, f in files.items()),
-        "时间段": f"{_mmss(start)} 起 {args.duration:.0f} 秒，stride={stride}",
+        "时间段": f"{_mmss(start)}–{_mmss(t_last)}（{t_last - start:.0f} 秒），stride={stride}",
     })
+    covered = t_last - start + stride / fps if k >= 0 else 0.0
+    (out / "run.json").write_text(json.dumps({"start": start, "fps": fps, "stride": stride, "end": t_last,
+                                              "duration": covered, "to_end": to_end}), encoding="utf-8")
     print(f"[diag] 完成 → {report}", flush=True)
 
 

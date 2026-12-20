@@ -180,3 +180,57 @@ def test_green_box_ignores_green_clothes(tmp_path):
     cv2.rectangle(img, (400, 60), (480, 330), (0, 255, 0), 3)
     x1, y1, x2, y2 = v._green_box(img)
     assert abs(x1 - 399) <= 2 and abs(y2 - 331) <= 2
+
+
+def _reference_grouping(keys, feats, tl, thr):
+    """The original O(n^3) greedy average linkage, kept as the reference for the fast version."""
+    keys = [k for k in keys if k in feats]
+    n = len(keys)
+    X = np.stack([feats[k] for k in keys])
+    S = X @ X.T
+    cannot = np.zeros((n, n), bool)
+    for i in range(n):
+        for j in range(i + 1, n):
+            a, b = tl[keys[i]], tl[keys[j]]
+            if a["cam"] == b["cam"] and min(a["t1"], b["t1"]) - max(a["t0"], b["t0"]) > 0.3:
+                cannot[i, j] = cannot[j, i] = True
+    size, alive, members = np.ones(n), np.ones(n, bool), {i: [i] for i in range(n)}
+    np.fill_diagonal(S, -np.inf)
+    while True:
+        M = np.where(cannot | ~alive[None, :] | ~alive[:, None], -np.inf, S)
+        i, j = np.unravel_index(int(np.argmax(M)), M.shape)
+        if not np.isfinite(M[i, j]) or M[i, j] < thr:
+            break
+        S[i, :] = (size[i] * S[i, :] + size[j] * S[j, :]) / (size[i] + size[j])
+        S[:, i] = S[i, :]
+        S[i, i] = -np.inf
+        cannot[i, :] |= cannot[j, :]
+        cannot[:, i] = cannot[i, :]
+        size[i] += size[j]
+        alive[j] = False
+        members[i] += members.pop(j)
+    order = sorted(members.values(), key=lambda m: -sum(len(tl[keys[x]]["obs"]) for x in m))
+    return {keys[x]: g for g, m in enumerate(order) for x in m}
+
+
+def test_fast_grouping_matches_reference_at_every_threshold():
+    m = _load()
+    rng = np.random.default_rng(0)
+    thrs = [0.60, 0.65, 0.70, 0.72, 0.75, 0.80, 0.85]
+    for trial in range(25):
+        n = int(rng.integers(2, 120))
+        C = rng.normal(size=(max(2, n // 6), 16))
+        X = C[rng.integers(0, len(C), n)] + rng.normal(scale=rng.uniform(0.3, 1.5), size=(n, 16))
+        X = (X / np.linalg.norm(X, axis=1, keepdims=True)).astype(np.float32)
+        if trial % 5 == 0:
+            X[1] = X[0]  # exact ties
+        keys = [f"cam_0{1 + i % 3}#{i}" for i in range(n)]
+        tl = {}
+        for k in keys:
+            a = float(rng.uniform(0, 100))
+            tl[k] = {"cam": k[:6], "t0": a, "t1": a + float(rng.uniform(0, 15)),
+                     "obs": [(a, None)] * int(rng.integers(1, 30))}
+        feats = dict(zip(keys, X))
+        multi = m.group_tracklets_multi(sorted(keys), feats, tl, thrs)
+        for thr in thrs:
+            assert multi[thr] == _reference_grouping(sorted(keys), feats, tl, thr), (trial, thr)

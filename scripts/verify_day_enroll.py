@@ -377,8 +377,9 @@ def cmd_link(args: argparse.Namespace) -> None:
 # ---------------------------------------------------------------- compare
 
 
-def tracks_metrics(path: Path) -> dict[str, float | int | None]:
-    rows = [json.loads(line) for line in path.open(encoding="utf-8") if line.strip()]
+def tracks_metrics(src: Path | list[dict]) -> dict[str, float | int | None]:
+    """Identity metrics of a diag run: the tracks.jsonl path, or its records already loaded."""
+    rows = src if isinstance(src, list) else [json.loads(line) for line in src.open(encoding="utf-8") if line.strip()]
     if not rows:
         return {}
 

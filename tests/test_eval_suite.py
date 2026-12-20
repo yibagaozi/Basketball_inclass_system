@@ -310,3 +310,67 @@ def test_frame_pairs_skip_hand_overs():
              "cam_01#3": {3.6: [500, 0, 550, 200]}}
     _, _, neg = m.frame_pairs(samples, [("cam_01#1", "cam_01#2"), ("cam_01#1", "cam_01#3")], boxes)
     assert [(p[0], p[2]) for p in neg] == [("cam_01#1", "cam_01#3")]
+
+
+def test_full_mode_reads_whole_class_without_scan(tmp_path, monkeypatch):
+    m = _load()
+    data, root = tmp_path / "data", tmp_path / "sessions"
+    monkeypatch.setattr(config, "DATA", data)
+    monkeypatch.setattr(m, "DATA", data)
+    for i, (sid, ts) in enumerate(DATES.items()):
+        _session(data, root, sid, ts, i, f"t3_{sid}")
+        (data / "outputs" / "diag" / f"t3_{sid}" / "run.json").write_text(json.dumps({"duration": 20.5}))
+    (root / GALLERY).mkdir()
+    for p in range(PEOPLE):
+        d = data / "enrollment" / GALLERY / f"stu_{p:02d}"
+        d.mkdir(parents=True)
+        np.save(d / "body_000.npy", BASE[p].astype(np.float32))
+    monkeypatch.setattr(m, "scan_activity", lambda *a, **k: (_ for _ in ()).throw(AssertionError("scanned")))
+    # aaaa: diag not done yet -> it is run to the end of the recording, from 0 (bbbb: cut at 0:15)
+    import shutil
+
+    diag_a = data / "outputs" / "diag" / "t3_aaaa1111"
+    keep = tmp_path / "keep"
+    shutil.copytree(diag_a, keep)
+    shutil.rmtree(diag_a)
+    calls = []
+
+    def run(cmd):
+        calls.append(cmd)
+        shutil.copytree(keep, diag_a)
+
+    monkeypatch.setattr(m, "_run", run)
+    args = argparse.Namespace(name="t3", gallery=GALLERY, sessions=list(DATES), root=str(root), duration=300.0,
+                              start=None, end=["bbbb=0:15"], full=True, segment=5.0, scan_cam="cam_03",
+                              class_size=4, min_group_frames=5, anchor=None, video=False, redo=None, func=None)
+    m.cmd_run(args)
+    assert len(calls) == 1 and "diag_identity.py" in calls[0][1]
+    cmd = calls[0]
+    assert cmd[cmd.index("--start") + 1] == "0.0" and cmd[cmd.index("--duration") + 1] == "0.0"
+    suite = data / "outputs" / "eval_suite" / "t3"
+    ss = {s["short"]: s for s in json.loads((suite / "suite.json").read_text(encoding="utf-8"))["sessions"]}
+    assert {s["window_source"] for s in ss.values()} == {"full"}
+    assert all(s["duration"] == 20.5 for s in ss.values())  # the span the diagnosis actually covered
+    summ = json.loads((suite / "summary.json").read_text(encoding="utf-8"))
+    seg = summ["per_session"]["aaaa1111"]["segments"]
+    assert [r["t0"] for r in seg] == [0.0, 5.0, 10.0, 15.0]  # the 0.5 s tail is dropped
+    assert all(r["persons_per_frame"] > 0 for r in seg) and seg[0]["high"] > 0 and seg[-1]["high"] == 0
+    rep = (suite / "report.md").read_text(encoding="utf-8")
+    assert "整堂课" in rep and "2b. 单堂课：随时间变化" in rep and "**随时间变化**" in rep
+
+
+def test_segments_counts_new_tracks_and_switches():
+    m = _load()
+    recs = []
+    for t in np.arange(0, 20, 0.5):
+        recs.append({"cam": "cam_01", "track_id": 1, "t": float(t), "student_id": "a" if t < 12 else "b",
+                     "confidence": "sticky", "candidates": [{"score": 0.5}, {"score": 0.49}]})
+    for t in np.arange(11, 20, 0.5):
+        recs.append({"cam": "cam_01", "track_id": 2, "t": float(t), "student_id": None, "confidence": None,
+                     "candidates": []})
+    seg = m.segments(recs, 0.0, 20.0, 2.0, 10.0)
+    assert len(seg) == 2
+    assert seg[0]["new_tracks_per_min"] == 6.0 and seg[1]["new_tracks_per_min"] == 6.0
+    assert seg[0]["switches_per_min"] == 0 and seg[1]["switches_per_min"] == 6.0
+    assert seg[0]["persons_per_frame"] == 1.0 and seg[1]["persons_per_frame"] == 38 / 20
+    assert seg[0]["near_tie"] == 1.0 and seg[1]["identified"] == 20 / 38

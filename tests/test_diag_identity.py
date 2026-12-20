@@ -102,6 +102,19 @@ def test_diag_identity_end_to_end(tmp_path, monkeypatch, capsys):
     assert (out / "sheets" / "stu_00.jpg").exists() and (out / "sheets" / "stu_01.jpg").exists()
     assert (out / "cam_01.mp4").stat().st_size > 0 and (out / "cam_03.mp4").stat().st_size > 0
     assert "完成" in capsys.readouterr().out
+    meta = json.loads((out / "run.json").read_text(encoding="utf-8"))
+    assert meta["duration"] == 3.0 and meta["to_end"] is False
+
+    # --duration 0: read to the end of the recordings (45 frames at 15 fps), from a later start
+    monkeypatch.setattr(sys, "argv", ["diag", "--gallery-session", "lesson1", "--name", "t2", "--no-video",
+                                      "--cam_01", str(vids["cam_01"]), "--cam_03", str(vids["cam_03"]),
+                                      "--start", "1", "--duration", "0"])
+    diag.main()
+    out2 = tmp_path / "outputs" / "diag" / "t2"
+    meta = json.loads((out2 / "run.json").read_text(encoding="utf-8"))
+    assert meta["to_end"] is True and abs(meta["duration"] - 2.0) < 1e-6
+    ts = [json.loads(line)["t"] for line in (out2 / "tracks.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert min(ts) == 1.0 and abs(max(ts) - (3.0 - 1 / 15)) < 0.01
 
 
 def test_handoff_and_switch_counting(tmp_path):

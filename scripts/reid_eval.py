@@ -239,8 +239,10 @@ def clustering(R: dict[str, Any], lt: Any) -> list[dict[str, float]]:
     w = {k: float(R["span"][k][2]) for k in keys}
     n_people = len({R["labels"][k] for k in keys})
     rows = []
-    for thr in np.round(np.arange(0.50, 0.90, 0.05), 2):
-        g = lt.group_tracklets(keys, R["feats"], tl, float(thr))
+    thrs = [float(t) for t in np.round(np.arange(0.50, 0.90, 0.05), 2)]
+    by_thr = lt.group_tracklets_multi(keys, R["feats"], tl, thrs)
+    for thr in thrs:
+        g = by_thr[thr]
         p, r = bcubed(g, R["labels"], w)
         rows.append({"thr": float(thr), "clusters": len(set(g.values())), "people": n_people,
                      "precision": p, "recall": r, "f": 2 * p * r / (p + r) if p + r else 0.0})
