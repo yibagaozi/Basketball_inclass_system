@@ -1,0 +1,207 @@
+"""scripts/eval_suite.py: label-free tracking / ReID / cross-class evaluation and report."""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import importlib.util
+import json
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pytest
+
+import src.config as config
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _load():
+    spec = importlib.util.spec_from_file_location("eval_suite", ROOT / "scripts" / "eval_suite.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _unit(v):
+    return v / np.linalg.norm(v)
+
+
+def test_discover_prefers_fixed_and_biggest_recording(tmp_path):
+    m = _load()
+    d = tmp_path / "6cb8f2bb-6be2-4684"
+    d.mkdir()
+    for name, size in [("20261030073119_cam_01.mkv", 100), ("20261030073119_cam_01_fixed.mkv", 100),
+                       ("20261030073119_cam_02.mkv", 100), ("20261030073119_cam_03.mkv", 100),
+                       ("20261030070000_cam_01.mkv", 10), ("20261030073119_cam_01.mkv.bak", 999)]:
+        (d / name).write_bytes(b"x" * size)
+    s = m.discover(tmp_path, "6cb8")
+    assert s["ts"] == "20261030073119" and s["date"] == "2026-10-30" and s["short"] == "6cb8f2bb"
+    assert s["files"]["cam_01"].endswith("_fixed.mkv") and set(s["files"]) == {"cam_01", "cam_02", "cam_03"}
+    assert s["other_recordings"] == ["20261030070000"]
+    with pytest.raises(SystemExit):
+        m.discover(tmp_path, "zzz")
+
+
+def test_pick_window_busiest():
+    m = _load()
+    curve = [(t, 3) for t in range(0, 100, 5)] + [(t, 12) for t in range(100, 200, 5)] + \
+            [(t, 2) for t in range(200, 400, 5)]
+    start, mean = m.pick_window(curve, 100)
+    assert start == 100 and mean == 12
+    assert m.pick_window([(0.0, 4)], 300) == (0.0, 4.0)
+
+
+def _tl(cam, t0, t1, x):
+    obs = [(round(t, 2), [x, 100, x + 50, 300]) for t in np.arange(t0, t1 + 1e-6, 0.5)]
+    return {"cam": cam, "obs": obs, "t0": obs[0][0], "t1": obs[-1][0]}
+
+
+def test_fragment_and_cooccur_pairs():
+    m = _load()
+    tl = {"cam_01#1": _tl("cam_01", 0, 10, 100), "cam_01#2": _tl("cam_01", 11, 20, 110),  # fragment
+          "cam_01#3": _tl("cam_01", 0, 20, 900),  # co-occurs with both, far away
+          "cam_02#1": _tl("cam_02", 11, 20, 100)}  # other camera: not a fragment
+    assert m.fragment_pairs(tl) == [("cam_01#1", "cam_01#2")]
+    assert sorted(m.cooccur_pairs(tl)) == [("cam_01#1", "cam_01#3"), ("cam_01#2", "cam_01#3")]
+
+
+def test_id_switches_ignores_unassigned():
+    m = _load()
+    rec = [{"cam": "cam_01", "track_id": 1, "t": t, "student_id": s}
+           for t, s in [(0, "a"), (1, None), (2, "a"), (3, "b"), (4, "a")]]
+    rec += [{"cam": "cam_01", "track_id": 2, "t": t, "student_id": "c"} for t in range(3)]
+    assert m.id_switches(rec) == (2, 1)
+
+
+def test_cycle_consistency():
+    m = _load()
+    ident = {g: (g, 0.9, 0.1, True) for g in "abc"}
+    best = {(x, y): ident for x in "XYZ" for y in "XYZ" if x != y}
+    ok, rnd, n = m.cycle_consistency(best)
+    assert ok == 1.0 and rnd == pytest.approx(1 / 3) and n == 18
+    best[("X", "Z")] = {"a": ("b", 0.5, 0, False), "b": ("a", 0.5, 0, False), "c": ("c", 0.9, 0.1, True)}
+    ok, _rnd, _n = m.cycle_consistency(best)
+    assert ok < 1.0
+
+
+# ------------------------------------------------------------------ end to end on synthetic data
+
+PEOPLE = 4
+BASE = [_unit(np.random.default_rng(i).standard_normal(64)) for i in range(PEOPLE)]
+DATES = {"aaaa1111": "20261023073000", "bbbb2222": "20261030073000", "cccc3333": "20261106073000"}
+GALLERY = "gggg0000-gallery"
+
+
+def _session(data: Path, root: Path, sid: str, ts: str, drift: int, run: str):
+    folder = root / f"{sid}-0000"
+    folder.mkdir(parents=True)
+    for cam in ("cam_01", "cam_02", "cam_03"):
+        (folder / f"{ts}_{cam}.mkv").write_bytes(b"x")
+    rng = np.random.default_rng(drift)
+    records, keys, feats, tracks, obs = [], [], [], [], {}
+    tid = 0
+    for p in range(PEOPLE):
+        x = 100 + 300 * p
+        # each person: two fragments on cam_01 (gap 1 s, same place), one track on cam_02
+        for cam, t0, t1 in (("cam_01", 0.0, 10.0), ("cam_01", 11.0, 20.0), ("cam_02", 0.0, 20.0)):
+            tid += 1
+            k = f"{cam}#{tid}"
+            f = _unit(BASE[p] + 0.05 * rng.standard_normal(64))
+            keys.append(k)
+            feats.append(f)
+            tracks.append([k, f"g_{p:03d}", cam, tid, "", "", 0, ""])
+            obs[k] = []
+            for t in np.arange(t0, t1 + 1e-6, 0.5):
+                t = round(float(t), 2)
+                sid_ = f"stu_{p:02d}" if (p != 3 or t < 15) else "stu_00"  # person 3 switches late
+                cand = [{"sid": f"stu_{q:02d}", "score": 0.8 - 0.1 * abs(q - p), "body": 0.8 - 0.1 * abs(q - p),
+                         "face": None, "color": 0.5} for q in range(PEOPLE)]
+                cand.sort(key=lambda c: -c["score"])
+                records.append({"cam": cam, "track_id": tid, "t": t, "bbox": [x, 100, x + 60, 340],
+                                "student_id": sid_, "confidence": "high" if t < 2 else "sticky",
+                                "candidates": cand})
+                obs[k].append([t, [x, 100, x + 60, 340]])
+    diag = data / "outputs" / "diag" / run
+    diag.mkdir(parents=True)
+    (diag / "tracks.jsonl").write_text("\n".join(json.dumps(r) for r in records), encoding="utf-8")
+    (diag / "report.md").write_text("# diag", encoding="utf-8")
+    lab = data / "outputs" / "label" / run
+    (lab / "crops").mkdir(parents=True)
+    s_keys, s_t, s_f = [], [], []
+    for k, f in zip(keys, feats):
+        for t in (obs[k][0][0], obs[k][-1][0]):
+            s_keys.append(k)
+            s_t.append(t)
+            s_f.append(_unit(f + 0.03 * rng.standard_normal(64)))
+    np.savez(lab / "features.npz", keys=np.array(keys), feats=np.stack(feats), s_keys=np.array(s_keys),
+             s_t=np.array(s_t), s_h=np.full(len(s_t), 240.0), s_feats=np.stack(s_f))
+    (lab / "tracklets.json").write_text(json.dumps({"tracklets": obs}), encoding="utf-8")
+    with (lab / "tracks.csv").open("w", newline="", encoding="utf-8-sig") as f:
+        w = csv.writer(f)
+        w.writerow(["track", "group", "cam", "track_id", "from", "to", "frames", "truth"])
+        w.writerows(tracks)
+    for k in keys:
+        img = np.full((192, 96, 3), 40 * (int(k.split("#")[1]) % 6), np.uint8)
+        cv2.imwrite(str(lab / "crops" / f"{k.replace('#', '_')}_0_1.00.jpg"), img)
+
+
+def test_run_and_report_end_to_end(tmp_path, monkeypatch):
+    m = _load()
+    data, root = tmp_path / "data", tmp_path / "sessions"
+    monkeypatch.setattr(config, "DATA", data)
+    monkeypatch.setattr(m, "DATA", data)
+    for i, (sid, ts) in enumerate(DATES.items()):
+        _session(data, root, sid, ts, i, f"t1_{sid}")
+    g = root / f"{GALLERY}"
+    g.mkdir()
+    (g / "20260918080335_cam_01.mkv").write_bytes(b"x")
+    for p in range(PEOPLE):
+        d = data / "enrollment" / GALLERY / f"stu_{p:02d}"
+        d.mkdir(parents=True)
+        np.save(d / "body_000.npy", BASE[p].astype(np.float32))
+
+    calls = []
+    monkeypatch.setattr(m, "_run", lambda cmd: calls.append(cmd))
+    args = argparse.Namespace(name="t1", gallery=GALLERY, sessions=list(DATES), root=str(root), duration=20.0,
+                              start=[f"{s}=0:00" for s in DATES], scan_cam="cam_03", class_size=4,
+                              min_group_frames=5, anchor=None, video=False, func=None)
+    m.cmd_run(args)
+    assert calls == []  # outputs already there: diag and label steps are skipped
+
+    suite = data / "outputs" / "eval_suite" / "t1"
+    summ = json.loads((suite / "summary.json").read_text(encoding="utf-8"))
+    ps = summ["per_session"]["aaaa1111"]
+    assert ps["frag_pairs"] == PEOPLE and ps["reid"]["auc"] > 0.95
+    assert ps["frame"]["n_pos"] == 3 * PEOPLE and ps["frame"]["auc"] > 0.95
+    assert ps["switches"] == 2 and ps["tracks_with_switch"] == 2  # cam_01 and cam_02 tracks
+    assert ps["group_counts"]["0.60"] == PEOPLE
+    assert ps["agreement"]["groups_multi_sid"] == 1  # person 3's group carries two ids
+    X = summ["cross_class"]
+    assert X["anchor"] == "cccc3333" and X["cycle"] == 1.0
+    assert all(v["mutual"] == 1.0 for v in X["pairs"].values())
+    assert X["vs_gallery"]["aaaa1111"]["days"] == 35 and X["vs_gallery"]["aaaa1111"]["distinct"] == PEOPLE
+    assert len(X["timeline"]) == PEOPLE and (suite / "timeline" / X["timeline"][0]).is_file()
+    html = (suite / "report.html").read_text(encoding="utf-8")
+    assert "结论摘要" in html and "<svg" in html and "跨课次识别" in html
+    assert (suite / "report.md").is_file()
+
+    # manual judgement: same group index across classes is the same person here
+    jp = suite / "cross_class_judge.csv"
+    with jp.open(encoding="utf-8-sig") as f:
+        rows = list(csv.DictReader(f))
+    assert len(rows) == PEOPLE * 2
+    for r in rows:
+        r["判断"] = "对" if r["基准组"] == r["匹配组"] else "错"
+    rows[0]["判断"] = "错"
+    with jp.open("w", newline="", encoding="utf-8-sig") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0]))
+        w.writeheader()
+        w.writerows(rows)
+    m.cmd_report(argparse.Namespace(name="t1"))
+    summ = json.loads((suite / "summary.json").read_text(encoding="utf-8"))
+    assert summ["judge"]["total"] == PEOPLE * 2 and summ["judge"]["accuracy"] == pytest.approx(7 / 8)
+    with jp.open(encoding="utf-8-sig") as f:  # filled judgements are never overwritten
+        assert sum(1 for r in csv.DictReader(f) if r["判断"]) == PEOPLE * 2
+    assert "人工判断" in (suite / "report.md").read_text(encoding="utf-8")

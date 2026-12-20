@@ -1,0 +1,987 @@
+#!/usr/bin/env python3
+"""一键评测多堂课：单堂课人物追踪 + 不用人脸的跨课次识别，并生成数据分析报告（不需要人工标注）。
+
+  python scripts/eval_suite.py run --name eval1 --gallery <第一次课注册库id> \
+      --sessions 3db9c5f9 52c66983 6cb8f2bb 1d8bd393 47dca70e 909104f8 c95a3958
+
+  python scripts/eval_suite.py report --name eval1     # 只重新生成报告（例如填了人工判断表之后）
+
+每堂课依次做（已完成的步骤自动跳过，中断后重跑会接着做）：
+  1. 找录像：sessions/<课程id>/ 下的 <时间>_cam_01..03.mkv（有 _fixed 版本时优先用）
+  2. 选时段：扫描整段录像的人数，自动选人最多的 --duration 秒（也可用 --start 指定）
+  3. 身份诊断：diag_identity.py（用 --gallery 注册库，与直播相同的检测/跟踪/匹配）
+  4. 外观分组：label_tracks.py prepare（逐条轨迹提身体特征，按外观自动分组，生成截图墙）
+然后汇总分析，输出 data/outputs/eval_suite/<name>/：
+  report.html / report.md   数据分析报告（图表、各项指标、自动结论、核对清单）
+  summary.json              全部指标（发给开发分析用）
+  timeline/*.jpg            跨课次对照图：最新一堂课的每个人，在其他各堂课里最像的人 + 注册库里最像的学生
+  cross_class_judge.csv     人工判断表（可选）：在“判断”列填 对/错，再运行 report 即可统计准确率
+
+评测不依赖人工标注，用的是不需要标注就能确定的关系：
+  · 同一机位同一时刻出现的两条轨迹一定是不同的人（确定的异人对）；
+  · 一条轨迹断开后 2 秒内在附近出现的新轨迹，大概率是同一个人（近似同人对）；
+  · 跨课次匹配的循环一致性：A→B、B→C 与 A→C 的结果是否吻合。
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import html
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from collections import Counter, defaultdict
+from datetime import datetime
+from itertools import permutations
+from pathlib import Path
+from typing import Any, Callable
+
+import cv2
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from src.config import DATA  # noqa: E402
+
+CAMS = ("cam_01", "cam_02", "cam_03")
+FILE_RE = re.compile(r"^(\d{14})_(cam_0[1-4])(_fixed)?\.mkv$", re.I)
+THRS = [0.60, 0.65, 0.70, 0.72, 0.75, 0.80, 0.85]
+TILE_W, TILE_H = 96, 192
+
+
+def _script(name: str):
+    spec = importlib.util.spec_from_file_location(name, ROOT / "scripts" / f"{name}.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _parse_time(text: str | None) -> float:
+    if not text:
+        return 0.0
+    v = 0.0
+    for part in str(text).split(":"):
+        v = v * 60 + float(part)
+    return v
+
+
+def _mmss(sec: float) -> str:
+    s = int(round(sec))
+    return f"{s // 3600}:{s % 3600 // 60:02d}:{s % 60:02d}" if s >= 3600 else f"{s // 60:02d}:{s % 60:02d}"
+
+
+def _suite_dir(name: str) -> Path:
+    return DATA / "outputs" / "eval_suite" / name
+
+
+def _diag_dir(run: str) -> Path:
+    return DATA / "outputs" / "diag" / run
+
+
+def _label_dir(run: str) -> Path:
+    return DATA / "outputs" / "label" / run
+
+
+def _pct(v: Any, fmt: str = "{:.0%}") -> str:
+    return "-" if v is None or (isinstance(v, float) and np.isnan(v)) else fmt.format(v)
+
+
+def _q(a: list[float] | np.ndarray, q: float) -> float | None:
+    a = [x for x in a if x is not None]
+    return float(np.percentile(a, q)) if len(a) else None
+
+
+# ---------------------------------------------------------------- 1. find videos
+
+
+def discover(root: Path, token: str) -> dict[str, Any]:
+    """Session folder by full id or prefix; the recording with the most data if there are several."""
+    cands = sorted(p for p in root.iterdir() if p.is_dir() and p.name.startswith(token))
+    if len(cands) != 1:
+        raise SystemExit(f"{root} 下以 {token} 开头的文件夹有 {len(cands)} 个，请给出更长的课程 id")
+    folder = cands[0]
+    rec: dict[str, dict[str, Path]] = defaultdict(dict)
+    for f in folder.iterdir():
+        m = FILE_RE.match(f.name)
+        if not m:
+            continue
+        ts, cam, fixed = m.group(1), m.group(2).lower(), m.group(3)
+        if cam not in rec[ts] or fixed:
+            rec[ts][cam] = f
+    if not rec:
+        raise SystemExit(f"{folder} 里没有 <时间>_cam_0X.mkv 录像")
+    ts = max(rec, key=lambda t: sum(p.stat().st_size for p in rec[t].values()))
+    files = {c: str(rec[ts][c]) for c in CAMS if c in rec[ts]}
+    if not files:
+        raise SystemExit(f"{folder} 里没有 cam_01..03 的录像")
+    return {"id": folder.name, "short": folder.name[:8], "folder": str(folder), "ts": ts,
+            "date": datetime.strptime(ts, "%Y%m%d%H%M%S").strftime("%Y-%m-%d"),
+            "files": files, "other_recordings": sorted(t for t in rec if t != ts)}
+
+
+# ---------------------------------------------------------------- 2. pick the busiest window
+
+
+def make_detector() -> Callable[[np.ndarray], list[list[float]]]:
+    from src.identity.sequential_enroll import _detect_persons_pose, _load_yolo
+
+    backend, kind = _load_yolo()
+    return lambda frame: [d["bbox"] for d in _detect_persons_pose(backend, kind, frame, 0.4)]
+
+
+def scan_activity(video: str, detector: Callable, every_s: float = 5.0, min_h: float = 100.0
+                  ) -> list[tuple[float, int]]:
+    cap = cv2.VideoCapture(video)
+    if not cap.isOpened():
+        raise SystemExit(f"打不开 {video}")
+    fps = float(cap.get(cv2.CAP_PROP_FPS) or 15.0)
+    step = max(1, int(round(fps * every_s)))
+    out: list[tuple[float, int]] = []
+    idx = 0
+    try:
+        while True:
+            if idx % step == 0:
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    break
+                n = sum(1 for b in detector(frame) if b[3] - b[1] >= min_h)
+                out.append((round(idx / fps, 2), n))
+                if len(out) % 60 == 0:
+                    print(f"    扫描到 {_mmss(idx / fps)}，当前 {n} 人", flush=True)
+            elif not cap.grab():
+                break
+            idx += 1
+    finally:
+        cap.release()
+    return out
+
+
+def pick_window(curve: list[tuple[float, int]], duration: float) -> tuple[float, float]:
+    """Start of the duration-long window with the most people on average (mean count)."""
+    if not curve:
+        return 0.0, 0.0
+    ts = np.array([t for t, _ in curve], float)
+    cs = np.array([c for _, c in curve], float)
+    best, best_s = -1.0, 0.0
+    last = ts[-1]
+    for t0 in ts:
+        if t0 + duration > last + 1e-6 and best >= 0:
+            break
+        m = cs[(ts >= t0) & (ts < t0 + duration)]
+        if len(m) and m.mean() > best:
+            best, best_s = float(m.mean()), float(t0)
+    return best_s, best
+
+
+# ---------------------------------------------------------------- 3/4. run the existing tools
+
+
+def _run(cmd: list[str]) -> None:
+    env = dict(os.environ, PYTHONPATH=str(ROOT), PYTHONIOENCODING="utf-8")
+    print("  $ " + " ".join(f'"{c}"' if " " in c else c for c in cmd), flush=True)
+    subprocess.run(cmd, check=True, env=env, cwd=str(ROOT))
+
+
+def run_session(s: dict, args: argparse.Namespace, suite: Path) -> dict:
+    run = f"{args.name}_{s['short']}"
+    s["run"] = run
+    sdir = suite / "sessions" / s["short"]
+    sdir.mkdir(parents=True, exist_ok=True)
+    # window
+    start_map = dict(x.split("=", 1) for x in (args.start or []))
+    start_txt = next((v for k, v in start_map.items() if s["id"].startswith(k)), None)
+    act_path = sdir / "activity.json"
+    if start_txt is not None:
+        s["start"], s["window_mean_persons"], s["window_source"] = _parse_time(start_txt), None, "manual"
+    elif act_path.is_file():
+        s.update(json.loads(act_path.read_text(encoding="utf-8"))["window"])
+    else:
+        cam = args.scan_cam if args.scan_cam in s["files"] else next(iter(s["files"]))
+        print(f"[suite] {s['short']} 扫描 {cam} 人数以选时段…", flush=True)
+        curve = scan_activity(s["files"][cam], make_detector())
+        start, mean = pick_window(curve, args.duration)
+        win = {"start": start, "window_mean_persons": mean, "window_source": f"auto({cam})"}
+        act_path.write_text(json.dumps({"cam": cam, "curve": curve, "window": win}), encoding="utf-8")
+        s.update(win)
+    s["duration"] = args.duration
+    cams = [a for c in CAMS if c in s["files"] for a in (f"--{c}", s["files"][c])]
+    start_arg = ["--start", str(s["start"])]
+    if not (_diag_dir(run) / "report.md").is_file():
+        print(f"[suite] {s['short']} 身份诊断 {_mmss(s['start'])} 起 {args.duration:.0f} 秒", flush=True)
+        _run([sys.executable, str(ROOT / "scripts" / "diag_identity.py"), "--gallery-session", args.gallery,
+              "--name", run, *cams, *start_arg, "--duration", str(args.duration)]
+             + ([] if args.video else ["--no-video"]))
+    if not (_label_dir(run) / "features.npz").is_file():
+        print(f"[suite] {s['short']} 外观分组", flush=True)
+        _run([sys.executable, str(ROOT / "scripts" / "label_tracks.py"), "prepare", "--run", run,
+              "--gallery", args.gallery, *cams, *start_arg, "--force"])
+    return s
+
+
+# ---------------------------------------------------------------- per-session analysis
+
+
+def load_features(label: Path) -> dict[str, np.ndarray]:
+    z = np.load(label / "features.npz")
+    return {str(k): np.asarray(v, np.float32) for k, v in zip(z["keys"], z["feats"])}
+
+
+def load_samples(label: Path) -> dict[str, list[tuple[float, float, np.ndarray]]]:
+    """Per-sample embeddings saved by label_tracks prepare: key → [(t, box height, unit feature)] by time."""
+    z = np.load(label / "features.npz")
+    out: dict[str, list] = defaultdict(list)
+    if "s_keys" not in z.files:
+        return out
+    for k, t, h, f in zip(z["s_keys"], z["s_t"], z["s_h"], z["s_feats"]):
+        f = np.asarray(f, np.float32)
+        out[str(k)].append((float(t), float(h), f / (np.linalg.norm(f) + 1e-8)))
+    for v in out.values():
+        v.sort(key=lambda x: x[0])
+    return out
+
+
+def frame_pairs(samples: dict[str, list], neg_pairs: list[tuple[str, str]], min_span: float = 4.0
+                ) -> tuple[np.ndarray, np.ndarray]:
+    """Single-frame ReID: first vs last sample of one long track (same person, unless the tracker switched)
+    against the closest-in-time samples of two tracks on screen together (different people)."""
+    pos = [float(v[0][2] @ v[-1][2]) for v in samples.values() if len(v) >= 2 and v[-1][0] - v[0][0] >= min_span]
+    neg = []
+    for a, b in neg_pairs:
+        A, B = samples.get(a), samples.get(b)
+        if A and B:
+            i, j = min(((i, j) for i in range(len(A)) for j in range(len(B))),
+                       key=lambda ij: abs(A[ij[0]][0] - B[ij[1]][0]))
+            neg.append(float(A[i][2] @ B[j][2]))
+    return np.array(pos), np.array(neg)
+
+
+def load_groups(label: Path) -> dict[str, str]:
+    with (label / "tracks.csv").open(encoding="utf-8-sig") as f:
+        return {r["track"]: r["group"] for r in csv.DictReader(f) if r.get("group")}
+
+
+def fragment_pairs(tl: dict[str, dict], max_gap: float = 2.0, max_dist: float = 1.0) -> list[tuple[str, str]]:
+    """A track ends and, within max_gap s, a new track starts nearby on the same camera (likely the same person)."""
+    by_cam: dict[str, list[str]] = defaultdict(list)
+    for k, d in tl.items():
+        by_cam[d["cam"]].append(k)
+    pairs = []
+    for keys in by_cam.values():
+        for a in keys:
+            A = tl[a]
+            ax = A["obs"][-1][1]
+            ah = max(1.0, ax[3] - ax[1])
+            acx, acy = (ax[0] + ax[2]) / 2, (ax[1] + ax[3]) / 2
+            best, bk = None, None
+            for b in keys:
+                B = tl[b]
+                gap = B["t0"] - A["t1"]
+                if b == a or not 0.0 < gap <= max_gap:
+                    continue
+                bx = B["obs"][0][1]
+                d = np.hypot((bx[0] + bx[2]) / 2 - acx, (bx[1] + bx[3]) / 2 - acy)
+                if d <= max_dist * ah and (best is None or gap < best):
+                    best, bk = gap, b
+            if bk:
+                pairs.append((a, bk))
+    return pairs
+
+
+def cooccur_pairs(tl: dict[str, dict], min_overlap: float = 0.5) -> list[tuple[str, str]]:
+    """Two tracks on screen at the same time on the same camera: certainly different people."""
+    keys = sorted(tl)
+    out = []
+    for i, a in enumerate(keys):
+        A = tl[a]
+        for b in keys[i + 1:]:
+            B = tl[b]
+            if A["cam"] == B["cam"] and min(A["t1"], B["t1"]) - max(A["t0"], B["t0"]) >= min_overlap:
+                out.append((a, b))
+    return out
+
+
+def _sims(pairs: list[tuple[str, str]], feats: dict[str, np.ndarray]) -> np.ndarray:
+    return np.array([float(feats[a] @ feats[b]) for a, b in pairs if a in feats and b in feats])
+
+
+def id_switches(records: list[dict]) -> tuple[int, int]:
+    """(switches, tracks with ≥1 switch): student id changes along a track, unassigned frames ignored."""
+    seq: dict[tuple, list[tuple[float, str]]] = defaultdict(list)
+    for r in records:
+        if r.get("student_id"):
+            seq[(r["cam"], r["track_id"])].append((float(r["t"]), r["student_id"]))
+    sw, tracks = 0, 0
+    for obs in seq.values():
+        obs.sort()
+        n = sum(1 for (_, a), (_, b) in zip(obs, obs[1:]) if a != b)
+        sw += n
+        tracks += n > 0
+    return sw, tracks
+
+
+def agreement(records: list[dict], groups: dict[str, str], min_share: float = 0.10) -> dict[str, Any]:
+    """System student ids vs appearance groups (both unverified: disagreement marks places to check)."""
+    g_sid: dict[str, Counter] = defaultdict(Counter)
+    for r in records:
+        g = groups.get(f"{r['cam']}#{r['track_id']}")
+        if g and r.get("student_id"):
+            g_sid[g][r["student_id"]] += 1
+    sid_g: dict[str, Counter] = defaultdict(Counter)
+    for g, c in g_sid.items():
+        for sid, n in c.items():
+            sid_g[sid][g] += n
+    tot = sum(sum(c.values()) for c in g_sid.values()) or 1
+    rows = []
+    for g, c in sorted(g_sid.items(), key=lambda kv: -sum(kv[1].values())):
+        n = sum(c.values())
+        sid, top = c.most_common(1)[0]
+        rows.append({"group": g, "frames": n, "top_sid": sid, "top_share": top / n,
+                     "sids": [s for s, v in c.most_common() if v / n >= min_share]})
+    sid_rows = []
+    for sid, c in sorted(sid_g.items(), key=lambda kv: -sum(kv[1].values())):
+        n = sum(c.values())
+        sid_rows.append({"sid": sid, "frames": n, "groups": [g for g, v in c.most_common() if v / n >= min_share]})
+    return {
+        "group_purity": sum(max(c.values()) for c in g_sid.values()) / tot,
+        "sid_purity": sum(max(c.values()) for c in sid_g.values()) / tot,
+        "groups_multi_sid": sum(1 for r in rows if len(r["sids"]) > 1),
+        "sids_multi_group": sum(1 for r in sid_rows if len(r["groups"]) > 1),
+        "groups": rows, "sids": sid_rows,
+    }
+
+
+def session_metrics(s: dict, args: argparse.Namespace) -> dict[str, Any]:
+    lt, vde, re_ = _script("label_tracks"), _script("verify_day_enroll"), _script("reid_eval")
+    tracks = _diag_dir(s["run"]) / "tracks.jsonl"
+    label = _label_dir(s["run"])
+    records = lt.load_records(tracks)
+    tl = lt.tracklets_from(records)
+    feats = load_features(label)
+    groups = load_groups(label)
+    minutes = max(s["duration"], 1.0) / 60.0
+
+    per_cam = {}
+    for cam in CAMS:
+        ks = [k for k, d in tl.items() if d["cam"] == cam]
+        if not ks:
+            continue
+        frames = {r["t"] for r in records if r["cam"] == cam}
+        n_rec = sum(1 for r in records if r["cam"] == cam)
+        life = [tl[k]["t1"] - tl[k]["t0"] for k in ks]
+        long_frames = sum(len(tl[k]["obs"]) for k in ks if tl[k]["t1"] - tl[k]["t0"] >= 10)
+        per_cam[cam] = {"tracks": len(ks), "tracks_per_min": len(ks) / minutes,
+                        "persons_per_frame": n_rec / max(1, len(frames)),
+                        "life_p25": _q(life, 25), "life_p50": _q(life, 50), "life_p75": _q(life, 75),
+                        "long_share": long_frames / max(1, n_rec)}
+    frag = fragment_pairs(tl)
+    neg = cooccur_pairs(tl)
+    fs, ns = _sims(frag, feats), _sims(neg, feats)
+    ver = re_.verification(fs, ns) if len(fs) and len(ns) else {}
+    sp, sn = frame_pairs(load_samples(label), neg)
+    fver = re_.verification(sp, sn) if len(sp) and len(sn) else {}
+    sw, sw_tracks = id_switches(records)
+    life_all = [d["t1"] - d["t0"] for d in tl.values()]
+
+    # how many people does ReID see at different thresholds
+    keys = sorted(k for k in tl if k in feats)
+    group_counts = {}
+    for thr in THRS:
+        g = lt.group_tracklets(keys, feats, tl, thr)
+        sizes = Counter()
+        for k, gi in g.items():
+            sizes[gi] += len(tl[k]["obs"])
+        group_counts[f"{thr:.2f}"] = sum(1 for v in sizes.values() if v >= args.min_group_frames)
+    sys_m = vde.tracks_metrics(tracks)
+    return {
+        "tracks": len(tl), "tracks_per_min": len(tl) / minutes, "life_p50": _q(life_all, 50),
+        "per_cam": per_cam,
+        "frag_pairs": len(frag), "frag_per_min": len(frag) / minutes,
+        "reid": {"frag_sim_p10": _q(fs, 10), "frag_sim_p50": _q(fs, 50), "neg_sim_p50": _q(ns, 50),
+                 "neg_sim_p99": _q(ns, 99), "neg_sim_max": float(ns.max()) if len(ns) else None,
+                 "auc": ver.get("auc"), "eer": ver.get("eer"),
+                 "frag_above_neg_p99": float((fs > np.percentile(ns, 99)).mean()) if len(fs) and len(ns) else None,
+                 "n_frag": int(len(fs)), "n_neg": int(len(ns))},
+        "frame": {"n_pos": int(len(sp)), "n_neg": int(len(sn)), "auc": fver.get("auc"), "eer": fver.get("eer"),
+                  "pos_p10": fver.get("pos_p10"), "pos_p50": fver.get("pos_p50"), "neg_p50": fver.get("neg_p50"),
+                  "neg_p99": fver.get("neg_p99"), "tar_far1": fver.get("tar_far1"), "tar_far5": fver.get("tar_far5")},
+        "system": sys_m,
+        "switches": sw, "switches_per_min": sw / minutes, "tracks_with_switch": sw_tracks,
+        "group_counts": group_counts,
+        "agreement": agreement(records, groups),
+    }
+
+
+# ---------------------------------------------------------------- cross-class (body only)
+
+
+def person_groups(s: dict, min_frames: int, max_groups: int) -> dict[str, dict]:
+    label = _label_dir(s["run"])
+    doc = json.loads((label / "tracklets.json").read_text(encoding="utf-8"))
+    obs = doc["tracklets"]
+    feats = load_features(label)
+    groups = load_groups(label)
+    by_g: dict[str, list[str]] = defaultdict(list)
+    for k, g in groups.items():
+        if k in feats:
+            by_g[g].append(k)
+    crops = defaultdict(list)
+    for p in (label / "crops").glob("*.jpg"):
+        parts = p.stem.split("_")
+        if len(parts) == 5:
+            crops[f"{parts[0]}_{parts[1]}#{parts[2]}"].append(p)
+    out = {}
+    for g, ks in by_g.items():
+        w = np.array([len(obs[k]) for k in ks], float)
+        if w.sum() < min_frames:
+            continue
+        proto = (np.stack([feats[k] for k in ks]) * w[:, None]).sum(0)
+        proto /= np.linalg.norm(proto) + 1e-8
+        ks.sort(key=lambda k: -len(obs[k]))
+        rep, cams = [], set()
+        for k in ks:  # one crop per camera first, from the longest tracks
+            cam = k.split("#")[0]
+            if crops.get(k) and cam not in cams:
+                cs = sorted(crops[k])
+                rep.append(str(cs[len(cs) // 2]))
+                cams.add(cam)
+            if len(rep) >= 2:
+                break
+        out[g] = {"proto": proto, "frames": int(w.sum()), "tracks": len(ks), "crops": rep}
+    top = sorted(out, key=lambda g: -out[g]["frames"])[:max_groups]
+    return {g: out[g] for g in top}
+
+
+def gallery_bodies(gallery: str) -> dict[str, np.ndarray]:
+    root = DATA / "enrollment" / gallery
+    out = {}
+    if not root.is_dir():
+        return out
+    for d in sorted(root.iterdir()):
+        bs = [np.load(p).astype(np.float32).reshape(-1) for p in sorted(d.glob("body_*.npy"))]
+        if bs:
+            m = np.mean([b / (np.linalg.norm(b) + 1e-8) for b in bs], axis=0)
+            out[d.name] = m / (np.linalg.norm(m) + 1e-8)
+    return out
+
+
+def _mat(P: dict[str, dict], Q: dict[str, dict] | dict[str, np.ndarray]) -> tuple[list, list, np.ndarray]:
+    a, b = list(P), list(Q)
+    A = np.stack([P[x]["proto"] for x in a])
+    B = np.stack([Q[y]["proto"] if isinstance(Q[y], dict) else Q[y] for y in b])
+    return a, b, A @ B.T
+
+
+def pair_stats(P: dict, Q: dict) -> dict[str, Any]:
+    from scipy.optimize import linear_sum_assignment
+
+    a, b, S = _mat(P, Q)
+    best = S.argmax(1)
+    col_best = S.argmax(0)
+    srt = np.sort(S, axis=1)
+    margin = srt[:, -1] - (srt[:, -2] if S.shape[1] > 1 else 0.0)
+    mutual = np.array([col_best[best[i]] == i for i in range(len(a))])
+    r, c = linear_sum_assignment(-S)
+    return {"n": len(a), "m": len(b), "best_p50": float(np.median(S.max(1))), "margin_p50": float(np.median(margin)),
+            "mutual": float(mutual.mean()), "hungarian_p50": float(np.median(S[r, c])),
+            "best": {a[i]: (b[best[i]], float(S[i, best[i]]), float(margin[i]), bool(mutual[i])) for i in range(len(a))}}
+
+
+def cycle_consistency(best: dict[tuple[str, str], dict]) -> tuple[float | None, float | None, int]:
+    """Share of A→B→C agreeing with A→C, and what random matching would give."""
+    ok = tot = 0
+    rnd = []
+    sessions = sorted({x for k in best for x in k})
+    for x, y, z in permutations(sessions, 3):
+        bxy, byz, bxz = best.get((x, y)), best.get((y, z)), best.get((x, z))
+        if not (bxy and byz and bxz):
+            continue
+        for g, (gy, *_r) in bxy.items():
+            if gy in byz and g in bxz:
+                tot += 1
+                ok += byz[gy][0] == bxz[g][0]
+        rnd.append(1.0 / max(1, len({v[0] for v in bxz.values()})))
+    return (ok / tot if tot else None), (float(np.mean(rnd)) if rnd else None), tot
+
+
+def cross_class(sessions: list[dict], args: argparse.Namespace, suite: Path) -> dict[str, Any]:
+    vde = _script("verify_day_enroll")
+    P = {s["short"]: person_groups(s, args.min_group_frames, args.class_size + 4) for s in sessions}
+    P = {k: v for k, v in P.items() if v}
+    dates = {s["short"]: s["date"] for s in sessions}
+    pairs, best = {}, {}
+    for x in P:
+        for y in P:
+            if x != y:
+                st = pair_stats(P[x], P[y])
+                best[(x, y)] = st["best"]
+                pairs[f"{x}>{y}"] = {k: v for k, v in st.items() if k != "best"}
+    cyc, cyc_rand, cyc_n = cycle_consistency(best)
+    G = gallery_bodies(args.gallery)
+    g_date = None
+    try:
+        g_date = discover(Path(args.root), args.gallery[:8])["date"]
+    except SystemExit:
+        pass
+    vs_gallery = {}
+    if G:
+        for x, groups in P.items():
+            st = pair_stats(groups, {k: {"proto": v} for k, v in G.items()})
+            assigned = Counter(v[0] for v in st["best"].values())
+            gap = ((datetime.fromisoformat(dates[x]) - datetime.fromisoformat(g_date)).days if g_date else None)
+            vs_gallery[x] = {k: v for k, v in st.items() if k != "best"}
+            vs_gallery[x].update({"days": gap, "distinct": len(assigned),
+                                  "conflicts": sum(1 for n in assigned.values() if n > 1),
+                                  "best": {g: list(v) for g, v in st["best"].items()}})
+    # timeline sheets for the anchor class
+    anchor = next((x for x in P if args.anchor and x.startswith(args.anchor[:8])), None) or \
+        max(P, key=lambda x: dates[x])
+    order = sorted((x for x in P if x != anchor), key=lambda x: dates[x])
+    tdir = suite / "timeline"
+    tdir.mkdir(parents=True, exist_ok=True)
+    for old in tdir.glob("*.jpg"):
+        old.unlink()
+    prev = DATA / "outputs" / "live" / args.gallery / "enroll_preview"
+    judge_rows = []
+    for g, info in sorted(P[anchor].items(), key=lambda kv: -kv[1]["frames"]):
+        tiles = [_tile(c, f"{dates[anchor][5:]} {g}", f"{info['frames']}f") for c in info["crops"][:2]]
+        tiles.append(np.full((TILE_H + 32, 8, 3), 255, np.uint8))
+        for y in order:
+            gy, sim, mg, mu = best[(anchor, y)][g]
+            crop = P[y][gy]["crops"][0] if P[y][gy]["crops"] else None
+            tiles.append(_tile(crop, f"{dates[y][5:]} {gy}", f"{sim:.2f}{' M' if mu else ''}"))
+            judge_rows.append([anchor, g, y, dates[y], gy, f"{sim:.3f}", f"{mg:.3f}", "Y" if mu else "", ""])
+        if G and anchor in vs_gallery:
+            sid, sim, mg, mu = vs_gallery[anchor]["best"][g]
+            img = vde._person_crop(prev / f"{sid}.jpg")
+            tiles.append(_tile(img, f"REG {sid}", f"{sim:.2f}{' M' if mu else ''}"))
+        cv2.imwrite(str(tdir / f"{anchor}_{g}.jpg"), np.hstack(tiles))
+    jp = suite / "cross_class_judge.csv"
+    if not jp.is_file() or not _judged(jp):
+        with jp.open("w", newline="", encoding="utf-8-sig") as f:
+            w = csv.writer(f)
+            w.writerow(["基准课", "基准组", "对比课", "对比日期", "匹配组", "相似度", "领先", "互为最像", "判断"])
+            w.writerows(judge_rows)
+    return {"anchor": anchor, "order": order, "groups": {x: len(v) for x, v in P.items()}, "pairs": pairs,
+            "cycle": cyc, "cycle_random": cyc_rand, "cycle_n": cyc_n, "gallery_date": g_date,
+            "vs_gallery": {x: {k: v for k, v in d.items() if k != "best"} for x, d in vs_gallery.items()},
+            "timeline": sorted(p.name for p in tdir.glob("*.jpg"))}
+
+
+def _tile(img: Any, line1: str, line2: str = "") -> np.ndarray:
+    if isinstance(img, (str, Path)):
+        img = cv2.imread(str(img))
+    tile = np.full((TILE_H + 32, TILE_W, 3), 40, np.uint8)
+    if img is not None and getattr(img, "size", 0):
+        s = min(TILE_W / img.shape[1], TILE_H / img.shape[0])
+        im = cv2.resize(img, (max(1, int(img.shape[1] * s)), max(1, int(img.shape[0] * s))))
+        y, x = (TILE_H - im.shape[0]) // 2, (TILE_W - im.shape[1]) // 2
+        tile[y:y + im.shape[0], x:x + im.shape[1]] = im
+    cv2.putText(tile, line1, (2, TILE_H + 13), cv2.FONT_HERSHEY_SIMPLEX, 0.33, (255, 255, 255), 1)
+    cv2.putText(tile, line2, (2, TILE_H + 27), cv2.FONT_HERSHEY_SIMPLEX, 0.36, (120, 230, 255), 1)
+    return tile
+
+
+def _judged(path: Path) -> bool:
+    with path.open(encoding="utf-8-sig") as f:
+        return any((r.get("判断") or "").strip() for r in csv.DictReader(f))
+
+
+def judge_summary(path: Path) -> dict[str, Any] | None:
+    if not path.is_file():
+        return None
+    by: dict[str, Counter] = defaultdict(Counter)
+    mutual: Counter = Counter()
+    with path.open(encoding="utf-8-sig") as f:
+        for r in csv.DictReader(f):
+            v = (r.get("判断") or "").strip().lower()
+            if v in ("对", "y", "yes", "1", "✓", "correct"):
+                ok = True
+            elif v in ("错", "n", "no", "0", "x", "×", "wrong"):
+                ok = False
+            else:
+                continue
+            by[r["对比日期"]]["ok" if ok else "bad"] += 1
+            mutual[(r.get("互为最像") == "Y", ok)] += 1
+    if not by:
+        return None
+    tot_ok = sum(c["ok"] for c in by.values())
+    tot = sum(c["ok"] + c["bad"] for c in by.values())
+    return {"total": tot, "accuracy": tot_ok / tot,
+            "by_date": {d: c["ok"] / (c["ok"] + c["bad"]) for d, c in sorted(by.items())},
+            "mutual_acc": (mutual[(True, True)] / (mutual[(True, True)] + mutual[(True, False)])
+                           if mutual[(True, True)] + mutual[(True, False)] else None),
+            "nonmutual_acc": (mutual[(False, True)] / (mutual[(False, True)] + mutual[(False, False)])
+                              if mutual[(False, True)] + mutual[(False, False)] else None)}
+
+
+# ---------------------------------------------------------------- report
+
+
+def _svg_bars(title: str, labels: list[str], series: dict[str, list[float | None]], fmt: str = "{:.2f}",
+              width: int = 640) -> str:
+    colors = ["#4c78a8", "#f58518", "#54a24b", "#e45756"]
+    vals = [v for vs in series.values() for v in vs if v is not None]
+    vmax = max(vals) if vals else 1.0
+    vmax = vmax if vmax > 0 else 1.0
+    n, k = len(labels), len(series)
+    row_h = 14 * k + 10
+    h = 40 + n * row_h + 20
+    left = 120
+    out = [f'<svg viewBox="0 0 {width} {h}" width="100%" style="max-width:{width}px" role="img">',
+           f'<text x="0" y="16" font-size="13" font-weight="600" fill="currentColor">{html.escape(title)}</text>']
+    for j, name in enumerate(series):
+        out.append(f'<rect x="{left + j * 140}" y="24" width="10" height="10" fill="{colors[j % 4]}"/>'
+                   f'<text x="{left + j * 140 + 14}" y="33" font-size="11" fill="currentColor">{html.escape(name)}</text>')
+    for i, lab in enumerate(labels):
+        y0 = 44 + i * row_h
+        out.append(f'<text x="0" y="{y0 + row_h / 2}" font-size="11" fill="currentColor">{html.escape(lab)}</text>')
+        for j, (name, vs) in enumerate(series.items()):
+            v = vs[i]
+            if v is None:
+                continue
+            wv = (width - left - 60) * max(0.0, v) / vmax
+            y = y0 + j * 14
+            out.append(f'<rect x="{left}" y="{y}" width="{wv:.1f}" height="11" fill="{colors[j % 4]}"/>'
+                       f'<text x="{left + wv + 4:.1f}" y="{y + 10}" font-size="10" fill="currentColor">'
+                       f'{fmt.format(v)}</text>')
+    out.append("</svg>")
+    return "".join(out)
+
+
+def _svg_activity(curve: list, start: float, dur: float, label: str, width: int = 640) -> str:
+    if not curve:
+        return ""
+    ts = [t for t, _ in curve]
+    cs = [c for _, c in curve]
+    tmax, cmax = max(ts) or 1.0, max(max(cs), 1)
+    h = 90
+    pts = " ".join(f"{20 + (width - 30) * t / tmax:.1f},{h - 15 - (h - 35) * c / cmax:.1f}" for t, c in curve)
+    x0 = 20 + (width - 30) * start / tmax
+    x1 = 20 + (width - 30) * min(tmax, start + dur) / tmax
+    return (f'<svg viewBox="0 0 {width} {h}" width="100%" style="max-width:{width}px">'
+            f'<rect x="{x0:.1f}" y="18" width="{max(1.0, x1 - x0):.1f}" height="{h - 33}" fill="#f58518" opacity="0.25"/>'
+            f'<polyline points="{pts}" fill="none" stroke="#4c78a8" stroke-width="1.2"/>'
+            f'<text x="0" y="12" font-size="11" fill="currentColor">{html.escape(label)}（最多 {cmax} 人，'
+            f'橙色为评测时段，横轴 0–{_mmss(tmax)}）</text></svg>')
+
+
+def _cell_color(v: float | None, lo: float, hi: float) -> str:
+    if v is None:
+        return ""
+    x = min(1.0, max(0.0, (v - lo) / (hi - lo if hi > lo else 1.0)))
+    return f' style="background: rgba(76,120,168,{0.12 + 0.6 * x:.2f})"'
+
+
+def findings(S: list[dict], M: dict[str, dict], X: dict[str, Any], J: dict | None) -> list[str]:
+    out = []
+    life = [M[s["short"]]["life_p50"] for s in S if M[s["short"]]["life_p50"] is not None]
+    tpm = [M[s["short"]]["tracks_per_min"] for s in S]
+    fpm = [M[s["short"]]["frag_per_min"] for s in S]
+    if life:
+        out.append(f"**跟踪碎片化**：各堂课每分钟新建 {min(tpm):.0f}–{max(tpm):.0f} 条轨迹，轨迹寿命中位 "
+                   f"{min(life):.1f}–{max(life):.1f} 秒；每分钟约 {np.median(fpm):.0f} 次“断开后 2 秒内在原地重新出现”。"
+                   "轨迹越碎，身份越依赖注册库匹配和“沿用身份”来接续。")
+    fa = [M[s["short"]]["reid"].get("frag_above_neg_p99") for s in S]
+    fa = [v for v in fa if v is not None]
+    aucs = [M[s["short"]]["reid"].get("auc") for s in S if M[s["short"]]["reid"].get("auc") is not None]
+    if aucs and fa:
+        out.append(f"**同一堂课内的重识别**：断轨前后两段 vs 同框两人，区分度 AUC {min(aucs):.2f}–{max(aucs):.2f}；"
+                   f"断轨前后相似度高于“同框异人 99% 分位”的比例 {min(fa):.0%}–{max(fa):.0%}。"
+                   "这个比例就是“只靠身体特征、几乎不会接错人”时能接回的断轨比例。")
+    fa1 = [M[s["short"]]["frame"].get("auc") for s in S if M[s["short"]]["frame"].get("auc") is not None]
+    tar = [M[s["short"]]["frame"].get("tar_far1") for s in S if M[s["short"]]["frame"].get("tar_far1") is not None]
+    if fa1 and tar:
+        out.append(f"**单帧重识别**：同一条轨迹首尾两帧 vs 同框两人，AUC {min(fa1):.2f}–{max(fa1):.2f}；"
+                   f"只允许 1% 误认时，能认出同一人的比例 {min(tar):.0%}–{max(tar):.0%}。")
+    st = [M[s["short"]]["system"].get("sticky") for s in S if M[s["short"]]["system"].get("sticky") is not None]
+    tie = [M[s["short"]]["system"].get("near_tie_lt_0.03") for s in S
+           if M[s["short"]]["system"].get("near_tie_lt_0.03") is not None]
+    if st and tie:
+        out.append(f"**系统身份（用第一次课注册库）**：识别结果中靠“沿用之前身份”的占 {min(st):.0%}–{max(st):.0%}，"
+                   f"前两名几乎打平的帧占 {min(tie):.0%}–{max(tie):.0%}；每分钟轨迹内换学号 "
+                   f"{min(M[s['short']]['switches_per_min'] for s in S):.0f}–{max(M[s['short']]['switches_per_min'] for s in S):.0f} 次。")
+    gp = [M[s["short"]]["agreement"]["group_purity"] for s in S]
+    out.append(f"**系统学号与外观分组的一致性**：同一外观组里最常见学号的占比 {min(gp):.0%}–{max(gp):.0%}。"
+               "两者都没有人工确认，低说明至少一方在把不同的人混在一起，请对照截图墙核对。")
+    pos50 = [M[s["short"]]["reid"]["frag_sim_p50"] for s in S if M[s["short"]]["reid"].get("frag_sim_p50") is not None]
+    neg99 = [M[s["short"]]["reid"]["neg_sim_p99"] for s in S if M[s["short"]]["reid"].get("neg_sim_p99") is not None]
+    if X.get("pairs") and pos50 and neg99:
+        same_pos, same_neg99 = float(np.median(pos50)), float(np.median(neg99))
+        cross = np.median([v["best_p50"] for v in X["pairs"].values()])
+        mutual = np.median([v["mutual"] for v in X["pairs"].values()])
+        out.append(f"**不用人脸的跨课次识别**：跨课次“最像的人”相似度中位 {cross:.2f}，同一堂课断轨前后中位 {same_pos:.2f}、"
+                   f"同框异人 99% 分位 {same_neg99:.2f}；互为最像的比例中位 {mutual:.0%}。"
+                   + ("跨课次最像者的相似度已落到同一堂课“异人”的范围，身体特征跨课次基本无法区分人。"
+                      if cross <= same_neg99 else "跨课次最像者仍高于同一堂课的异人上限，身体特征跨课次还保留部分区分能力。"))
+        if X.get("cycle") is not None:
+            out.append(f"**循环一致性**：A→B→C 与 A→C 结果一致的比例 {X['cycle']:.0%}（随机匹配约 {X['cycle_random']:.0%}）。"
+                       "明显高于随机说明跨课次匹配有信号，接近随机说明基本是噪声。")
+    if X.get("vs_gallery"):
+        vg = sorted(X["vs_gallery"].items(), key=lambda kv: kv[1].get("days") or 0)
+        txt = "，".join(f"{d.get('days')} 天后 {d['best_p50']:.2f}" for _x, d in vg)
+        out.append(f"**与第一次课注册库（只用身体特征）**：各堂课“最像注册学生”的相似度中位：{txt}。")
+    if J:
+        out.append(f"**人工判断**：已判断 {J['total']} 条跨课次匹配，正确 {J['accuracy']:.0%}；互为最像的正确率 "
+                   f"{_pct(J['mutual_acc'])}，非互为最像 {_pct(J['nonmutual_acc'])}。")
+    return out
+
+
+def build_report(suite: Path, cfg: dict, S: list[dict], M: dict, X: dict) -> None:
+    vde = _script("verify_day_enroll")
+    J = judge_summary(suite / "cross_class_judge.csv")
+    labs = [f"{s['date'][5:]} {s['short']}" for s in S]
+    F = findings(S, M, X, J)
+    rel = lambda p: os.path.relpath(p, suite).replace("\\", "/")  # noqa: E731
+
+    def table(head: list[str], rows: list[list[str]]) -> str:
+        return ("<table><thead><tr>" + "".join(f"<th>{h}</th>" for h in head) + "</tr></thead><tbody>"
+                + "".join("<tr>" + "".join(f"<td>{c}</td>" for c in r) + "</tr>" for r in rows) + "</tbody></table>")
+
+    def md_table(head: list[str], rows: list[list[str]]) -> str:
+        strip = lambda c: re.sub(r"<[^>]+>", "", c)  # noqa: E731
+        return "\n".join(["| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
+                         + ["| " + " | ".join(strip(c) for c in r) + " |" for r in rows])
+
+    sec: list[tuple[str, str, str]] = []  # (title, html, md)
+    rows = []
+    for s in S:
+        m = M[s["short"]]
+        rows.append([s["date"], s["short"], f"{_mmss(s['start'])}–{_mmss(s['start'] + s['duration'])}",
+                     s.get("window_source", ""), "/".join(c[-2:] for c in s["files"]),
+                     f"{np.mean([v['persons_per_frame'] for v in m['per_cam'].values()]):.1f}",
+                     str(m["tracks"]), str(X["groups"].get(s["short"], "-"))])
+    head = ["日期", "课程", "评测时段", "时段来源", "机位", "平均每帧人数", "轨迹数", "外观组（≥阈值帧）"]
+    acts = ""
+    for s in S:
+        p = suite / "sessions" / s["short"] / "activity.json"
+        if p.is_file():
+            d = json.loads(p.read_text(encoding="utf-8"))
+            acts += _svg_activity(d["curve"], s["start"], s["duration"], f"{s['date']} {s['short']} {d['cam']}")
+    sec.append(("1. 概览", table(head, rows) + acts, md_table(head, rows)))
+
+    head = ["课程", "轨迹/分钟", "寿命 p25/p50/p75（秒）", "≥10 秒轨迹覆盖的帧", "断轨重现/分钟"]
+    rows = []
+    for s, lab in zip(S, labs):
+        m = M[s["short"]]
+        for cam, c in m["per_cam"].items():
+            rows.append([f"{lab} {cam}", f"{c['tracks_per_min']:.0f}",
+                         f"{_pct(c['life_p25'], '{:.1f}')} / {_pct(c['life_p50'], '{:.1f}')} / {_pct(c['life_p75'], '{:.1f}')}",
+                         _pct(c["long_share"]), ""])
+        rows.append([f"<b>{lab} 合计</b>", f"{m['tracks_per_min']:.0f}", f"中位 {_pct(m['life_p50'], '{:.1f}')}", "",
+                     f"{m['frag_per_min']:.1f}"])
+    chart = _svg_bars("每分钟新建轨迹 / 断轨重现次数", labs,
+                      {"轨迹/分钟": [M[s["short"]]["tracks_per_min"] for s in S],
+                       "断轨重现/分钟": [M[s["short"]]["frag_per_min"] for s in S]}, "{:.0f}")
+    sec.append(("2. 单堂课：跟踪", chart + table(head, rows), md_table(head, rows)))
+
+    keys = ["top1_body_p50", "top1_face_p90", "near_tie_lt_0.03", "high", "medium", "sticky",
+            "assigned_eq_top1", "fresh_eq_body_best", "top3_color_spread_p50", "hub_top1_share", "hub_sid"]
+    names = {k: lab for k, lab, _f in vde.COMPARE_ROWS}
+    fmts = {k: f for k, _l, f in vde.COMPARE_ROWS}
+    head = ["指标"] + labs
+    rows = [[names[k]] + [("-" if M[s["short"]]["system"].get(k) is None else fmts[k].format(M[s["short"]]["system"][k]))
+                          for s in S] for k in keys]
+    rows.append(["轨迹内换学号/分钟"] + [f"{M[s['short']]['switches_per_min']:.1f}" for s in S])
+    rows.append(["外观组内最常见学号占比"] + [_pct(M[s["short"]]["agreement"]["group_purity"]) for s in S])
+    rows.append(["学号内最常见外观组占比"] + [_pct(M[s["short"]]["agreement"]["sid_purity"]) for s in S])
+    rows.append(["混了多个学号的外观组数"] + [str(M[s["short"]]["agreement"]["groups_multi_sid"]) for s in S])
+    rows.append(["跨多个外观组的学号数"] + [str(M[s["short"]]["agreement"]["sids_multi_group"]) for s in S])
+    chart = _svg_bars("识别结果构成", labs, {
+        "沿用身份 sticky": [M[s["short"]]["system"].get("sticky") for s in S],
+        "前两名几乎打平": [M[s["short"]]["system"].get("near_tie_lt_0.03") for s in S],
+        "外观组一致性": [M[s["short"]]["agreement"]["group_purity"] for s in S]}, "{:.0%}")
+    links = "".join(f'<li>{lab}：<a href="{rel(_diag_dir(s["run"]) / "sheets")}">学号截图墙</a> · '
+                    f'<a href="{rel(_label_dir(s["run"]) / "groups")}">外观分组截图墙</a> · '
+                    f'<a href="{rel(_diag_dir(s["run"]) / "report.md")}">诊断报告</a></li>' for s, lab in zip(S, labs))
+    sec.append(("3. 单堂课：系统身份（用第一次课注册库）", chart + table(head, rows) + f"<ul>{links}</ul>",
+                md_table(head, rows)))
+
+    head = ["指标"] + labs
+    R = lambda k, f="{:.2f}": [_pct(M[s["short"]]["reid"].get(k), f) for s in S]  # noqa: E731
+    rows = [["断轨前后对数 / 同框异人对数"] + [f"{M[s['short']]['reid']['n_frag']} / {M[s['short']]['reid']['n_neg']}" for s in S],
+            ["区分度 AUC（断轨前后 vs 同框异人）"] + R("auc", "{:.3f}"),
+            ["等错误率"] + R("eer", "{:.1%}"),
+            ["断轨前后相似度 p10 / 中位"] + [f"{_pct(M[s['short']]['reid'].get('frag_sim_p10'), '{:.2f}')} / "
+                                       f"{_pct(M[s['short']]['reid'].get('frag_sim_p50'), '{:.2f}')}" for s in S],
+            ["同框异人相似度 中位 / p99 / 最高"] + [f"{_pct(M[s['short']]['reid'].get('neg_sim_p50'), '{:.2f}')} / "
+                                           f"{_pct(M[s['short']]['reid'].get('neg_sim_p99'), '{:.2f}')} / "
+                                           f"{_pct(M[s['short']]['reid'].get('neg_sim_max'), '{:.2f}')}" for s in S],
+            ["断轨前后高于异人 p99 的比例"] + R("frag_above_neg_p99", "{:.0%}")]
+    Fm = lambda k, f="{:.2f}": [_pct(M[s["short"]]["frame"].get(k), f) for s in S]  # noqa: E731
+    rows += [["单帧：同轨迹首尾对数 / 同框异人对数"] + [f"{M[s['short']]['frame']['n_pos']} / {M[s['short']]['frame']['n_neg']}"
+                                                for s in S],
+             ["单帧：区分度 AUC"] + Fm("auc", "{:.3f}"),
+             ["单帧：等错误率"] + Fm("eer", "{:.1%}"),
+             ["单帧：同轨迹首尾 p10 / 中位"] + [f"{_pct(M[s['short']]['frame'].get('pos_p10'), '{:.2f}')} / "
+                                         f"{_pct(M[s['short']]['frame'].get('pos_p50'), '{:.2f}')}" for s in S],
+             ["单帧：同框异人 中位 / p99"] + [f"{_pct(M[s['short']]['frame'].get('neg_p50'), '{:.2f}')} / "
+                                        f"{_pct(M[s['short']]['frame'].get('neg_p99'), '{:.2f}')}" for s in S],
+             ["单帧：误认 1% / 5% 时能认出的比例"] + [f"{_pct(M[s['short']]['frame'].get('tar_far1'))} / "
+                                              f"{_pct(M[s['short']]['frame'].get('tar_far5'))}" for s in S]]
+    rows += [[f"外观组数（阈值 {t}，≥{cfg['min_group_frames']} 帧）"] + [str(M[s["short"]]["group_counts"][t]) for s in S]
+             for t in M[S[0]["short"]]["group_counts"]]
+    chart = _svg_bars("断轨前后 vs 同框异人：相似度中位", labs, {
+        "断轨前后": [M[s["short"]]["reid"].get("frag_sim_p50") for s in S],
+        "同框异人": [M[s["short"]]["reid"].get("neg_sim_p50") for s in S],
+        "同框异人 p99": [M[s["short"]]["reid"].get("neg_sim_p99") for s in S]})
+    note = ("<p>轨迹级：断轨前后两段的平均特征 vs 同框两人的平均特征。单帧级：同一条长轨迹的第一帧 vs 最后一帧"
+            "（中间人可能转身、跑动）vs 同框两人最接近时刻的单帧——更接近直播里逐帧匹配的难度。</p>"
+            f"<p>班级约 {cfg['class_size']} 人。外观组数在某个阈值附近接近班级人数，说明身体特征能把这堂课的人分开；"
+            "组数远多于人数是一个人被拆散，远少于人数是多人被并成一组。</p>")
+    sec.append(("4. 单堂课：重识别模型（无需标注的代理指标）", chart + note + table(head, rows), md_table(head, rows)))
+
+    if X.get("pairs"):
+        shorts = [s["short"] for s in S if s["short"] in X["groups"]]
+        lab_of = {s["short"]: f"{s['date'][5:]}" for s in S}
+        vals = [v["best_p50"] for v in X["pairs"].values()]
+        lo, hi = min(vals), max(vals)
+        head = ["行→列"] + [lab_of[y] for y in shorts]
+        rows_h, rows_m = [], []
+        for x in shorts:
+            cells_h, cells_m = [lab_of[x]], [lab_of[x]]
+            for y in shorts:
+                v = X["pairs"].get(f"{x}>{y}")
+                if not v:
+                    cells_h.append("—")
+                    cells_m.append("—")
+                    continue
+                cells_h.append(f'<span{_cell_color(v["best_p50"], lo, hi)}>{v["best_p50"]:.2f} / {v["mutual"]:.0%}</span>')
+                cells_m.append(f'{v["best_p50"]:.2f} / {v["mutual"]:.0%}')
+            rows_h.append(cells_h)
+            rows_m.append(cells_m)
+        body = ("<p>每格：行这堂课里每个人在列那堂课里最像的人，相似度的中位 / 互为最像的比例。</p>" + table(head, rows_h))
+        md = "每格：最像者相似度中位 / 互为最像比例\n\n" + md_table(head, rows_m)
+        if X.get("cycle") is not None:
+            t = f"循环一致性 {X['cycle']:.0%}（随机约 {X['cycle_random']:.0%}，样本 {X['cycle_n']}）"
+            body += f"<p>{t}</p>"
+            md += f"\n\n{t}"
+        if X.get("vs_gallery"):
+            vg = sorted(X["vs_gallery"].items(), key=lambda kv: kv[1].get("days") or 0)
+            head2 = ["课程", "距注册（天）", "最像注册学生 相似度中位", "领先中位", "互为最像", "用到的学生数", "多组抢同一学生"]
+            rows2 = [[lab_of[x], str(d.get("days")), f"{d['best_p50']:.2f}", f"{d['margin_p50']:.3f}",
+                      _pct(d["mutual"]), str(d["distinct"]), str(d["conflicts"])] for x, d in vg]
+            body += "<h3>与第一次课注册库（只用身体特征）</h3>" + table(head2, rows2)
+            body += _svg_bars("距注册天数 → 最像注册学生的相似度中位", [f"{d.get('days')} 天 {lab_of[x]}" for x, d in vg],
+                              {"相似度中位": [d["best_p50"] for _x, d in vg]})
+            md += "\n\n与第一次课注册库（只用身体特征）\n\n" + md_table(head2, rows2)
+        imgs = "".join(f'<figure><img src="timeline/{n}" loading="lazy"><figcaption>{n}</figcaption></figure>'
+                       for n in X["timeline"])
+        body += (f"<h3>跨课次对照图（基准：{lab_of[X['anchor']]} {X['anchor']}）</h3>"
+                 "<p>每行：基准课里的一个人（前两格）→ 其他各堂课里最像的人（按日期）→ 注册库里最像的学生（REG）。"
+                 "格下数字为相似度，M 表示互为最像。可在 cross_class_judge.csv 的“判断”列填 对/错，"
+                 "然后运行 <code>eval_suite.py report</code> 统计准确率。</p>" + f'<div class="tl">{imgs}</div>')
+        sec.append(("5. 跨课次识别（不用人脸，只用身体特征）", body, md))
+
+    sec.insert(0, ("结论摘要", "<ul>" + "".join(f"<li>{_md_inline(f)}</li>" for f in F) + "</ul>",
+                   "\n".join(f"- {f}" for f in F)))
+    css = """
+:root{--bg:#fff;--fg:#1d1d1f;--mut:#666;--line:#ddd;--head:#f4f5f7}
+@media (prefers-color-scheme: dark){:root:not([data-theme="light"]){--bg:#16181b;--fg:#e6e6e6;--mut:#9aa;--line:#333;--head:#202328}}
+body{background:var(--bg);color:var(--fg);font:14px/1.6 -apple-system,"Segoe UI","Microsoft YaHei",sans-serif;
+max-width:1100px;margin:0 auto;padding:16px}
+table{border-collapse:collapse;margin:8px 0 16px;font-size:13px;display:block;overflow-x:auto}
+th,td{border:1px solid var(--line);padding:4px 8px;text-align:left;white-space:nowrap}th{background:var(--head)}
+figure{margin:8px 0}.tl figure{display:inline-block;margin:4px 8px 4px 0;vertical-align:top}img{max-width:100%;height:auto;border:1px solid var(--line)}
+figcaption,.mut{color:var(--mut);font-size:12px}h2{border-bottom:1px solid var(--line);padding-bottom:4px;margin-top:32px}
+"""
+    title = f"人物追踪与跨课次识别评测 · {cfg['name']}"
+    meta = (f"<p class='mut'>生成于 {time.strftime('%Y-%m-%d %H:%M')} · 注册库 {cfg['gallery']} · 每堂课 "
+            f"{cfg['duration']:.0f} 秒 · 班级约 {cfg['class_size']} 人</p>")
+    page = (f"<!doctype html><html lang='zh'><head><meta charset='utf-8'><meta name='viewport' "
+            f"content='width=device-width,initial-scale=1'><title>{html.escape(title)}</title><style>{css}</style></head>"
+            f"<body><h1>{html.escape(title)}</h1>{meta}"
+            + "".join(f"<h2>{t}</h2>{h}" for t, h, _m in sec) + "</body></html>")
+    (suite / "report.html").write_text(page, encoding="utf-8")
+    md = [f"# {title}", "", re.sub(r"<[^>]+>", "", meta), ""]
+    for t, _h, m in sec:
+        md += [f"## {t}", "", m, ""]
+    (suite / "report.md").write_text("\n".join(md), encoding="utf-8")
+
+
+def _md_inline(text: str) -> str:
+    return re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", html.escape(text))
+
+
+def _json_safe(o: Any) -> Any:
+    if isinstance(o, dict):
+        return {str(k): _json_safe(v) for k, v in o.items()}
+    if isinstance(o, (list, tuple)):
+        return [_json_safe(v) for v in o]
+    if isinstance(o, (np.floating, np.integer)):
+        return o.item()
+    if isinstance(o, np.ndarray):
+        return o.tolist()
+    return o
+
+
+def analyse(suite: Path, cfg: dict, sessions: list[dict]) -> Path:
+    args = argparse.Namespace(**cfg)
+    print("[suite] 分析单堂课…", flush=True)
+    M = {s["short"]: session_metrics(s, args) for s in sessions}
+    print("[suite] 分析跨课次…", flush=True)
+    X = cross_class(sessions, args, suite) if len(sessions) >= 2 else {"groups": {}, "pairs": {}, "timeline": []}
+    build_report(suite, cfg, sessions, M, X)
+    (suite / "summary.json").write_text(json.dumps(_json_safe({
+        "config": cfg, "sessions": sessions, "per_session": M, "cross_class": X,
+        "judge": judge_summary(suite / "cross_class_judge.csv")}), ensure_ascii=False, indent=1), encoding="utf-8")
+    print(f"[suite] 报告 → {suite / 'report.html'}", flush=True)
+    return suite / "report.html"
+
+
+def cmd_run(args: argparse.Namespace) -> None:
+    suite = _suite_dir(args.name)
+    suite.mkdir(parents=True, exist_ok=True)
+    root = Path(args.root)
+    sessions = sorted((discover(root, t) for t in args.sessions), key=lambda s: s["date"])
+    cfg = {k: v for k, v in vars(args).items() if k != "func"}
+    for i, s in enumerate(sessions, 1):
+        print(f"\n[suite] ({i}/{len(sessions)}) {s['date']} {s['id']}  录像 {s['ts']}", flush=True)
+        if s["other_recordings"]:
+            print(f"[suite]   该课还有其他录像 {s['other_recordings']}，按数据量选用 {s['ts']}", flush=True)
+        run_session(s, args, suite)
+        (suite / "suite.json").write_text(json.dumps({"config": cfg, "sessions": sessions}, ensure_ascii=False,
+                                                     indent=1), encoding="utf-8")
+    analyse(suite, cfg, sessions)
+
+
+def cmd_report(args: argparse.Namespace) -> None:
+    suite = _suite_dir(args.name)
+    p = suite / "suite.json"
+    if not p.is_file():
+        sys.exit(f"找不到 {p}，先运行 run")
+    doc = json.loads(p.read_text(encoding="utf-8"))
+    analyse(suite, doc["config"], doc["sessions"])
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    r = sub.add_parser("run", help="诊断 + 外观分组 + 分析 + 报告")
+    r.add_argument("--name", required=True, help="本次评测的名字（输出目录名）")
+    r.add_argument("--gallery", required=True, help="注册库 id（第一次课）")
+    r.add_argument("--sessions", nargs="+", required=True, help="课程 id 或其前缀，空格分隔")
+    r.add_argument("--root", default=str(ROOT / "sessions"), help="录像根目录（默认 仓库/sessions）")
+    r.add_argument("--duration", type=float, default=300.0, help="每堂课评测多少秒（默认 300）")
+    r.add_argument("--start", nargs="*", default=None, help="手动指定时段起点，如 c95a3958=20:00 6cb8f2bb=40:00")
+    r.add_argument("--scan-cam", default="cam_03", help="自动选时段时扫描的机位（默认 cam_03）")
+    r.add_argument("--class-size", type=int, default=16, help="班级人数（默认 16）")
+    r.add_argument("--min-group-frames", type=int, default=150, help="外观组至少多少帧才算一个人（默认 150）")
+    r.add_argument("--anchor", default=None, help="跨课次对照图的基准课（默认最近一堂）")
+    r.add_argument("--video", action="store_true", help="诊断时输出带框标注视频（更慢、更占空间）")
+    r.set_defaults(func=cmd_run)
+    p = sub.add_parser("report", help="只重新分析并生成报告")
+    p.add_argument("--name", required=True)
+    p.set_defaults(func=cmd_report)
+    args = ap.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()
