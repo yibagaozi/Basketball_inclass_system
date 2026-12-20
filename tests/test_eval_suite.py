@@ -166,7 +166,7 @@ def test_run_and_report_end_to_end(tmp_path, monkeypatch):
     monkeypatch.setattr(m, "_run", lambda cmd: calls.append(cmd))
     args = argparse.Namespace(name="t1", gallery=GALLERY, sessions=list(DATES), root=str(root), duration=20.0,
                               start=[f"{s}=0:00" for s in DATES], scan_cam="cam_03", class_size=4,
-                              min_group_frames=5, anchor=None, video=False, func=None)
+                              min_group_frames=5, anchor=None, video=False, redo=None, func=None)
     m.cmd_run(args)
     assert calls == []  # outputs already there: diag and label steps are skipped
 
@@ -205,3 +205,79 @@ def test_run_and_report_end_to_end(tmp_path, monkeypatch):
     with jp.open(encoding="utf-8-sig") as f:  # filled judgements are never overwritten
         assert sum(1 for r in csv.DictReader(f) if r["判断"]) == PEOPLE * 2
     assert "人工判断" in (suite / "report.md").read_text(encoding="utf-8")
+
+
+def test_sanity_flags_window_mismatch():
+    m = _load()
+    recs = [{"cam": "cam_03", "t": round(i / 15, 2)} for j in range(0, 4500, 50) for i in (j, j + 1)]  # sparse
+    args = argparse.Namespace(scan_cam="cam_03")
+    bad = m.sanity(recs, {"duration": 300.0, "window_mean_persons": 8.0}, args)
+    assert bad["issues"] and bad["ratio"] < 0.05
+    ok = m.sanity([{"cam": "cam_03", "t": round(i / 15, 2)} for i in range(4500) for _ in range(5)],
+                  {"duration": 300.0, "window_mean_persons": 8.0}, args)
+    assert ok["fps"] == pytest.approx(15, rel=0.05) and not ok["issues"]
+    assert not m.sanity(recs, {"duration": 300.0, "window_mean_persons": None}, args)["issues"]
+
+
+def test_seek_decode_lands_on_frame_index(tmp_path):
+    from src.utils.video_io import seek_to
+
+    path = tmp_path / "v.avi"
+    w = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"MJPG"), 10.0, (32, 32))
+    for i in range(60):
+        w.write(np.full((32, 32, 3), i * 4, np.uint8))
+    w.release()
+    cap = cv2.VideoCapture(str(path))
+    assert seek_to(cap, 2.5, 10.0) == 25
+    ok, frame = cap.read()
+    assert ok and abs(int(frame.mean()) - 100) <= 3
+    with pytest.raises(RuntimeError):
+        seek_to(cv2.VideoCapture(str(path)), 9.0, 10.0)
+    assert seek_to(cap, 0.0, 10.0) == 0
+
+
+def test_flagged_session_is_excluded_and_redo_deletes(tmp_path, monkeypatch):
+    m = _load()
+    data, root = tmp_path / "data", tmp_path / "sessions"
+    monkeypatch.setattr(config, "DATA", data)
+    monkeypatch.setattr(m, "DATA", data)
+    for i, (sid, ts) in enumerate(DATES.items()):
+        _session(data, root, sid, ts, i, f"t2_{sid}")
+    suite = data / "outputs" / "eval_suite" / "t2"
+    act = suite / "sessions" / "cccc3333"
+    act.mkdir(parents=True)
+    win = {"start": 0.0, "window_mean_persons": 40.0, "window_source": "auto(cam_03)"}
+    (act / "activity.json").write_text(json.dumps({"cam": "cam_03", "curve": [[0, 40]], "window": win}))
+    calls = []
+    monkeypatch.setattr(m, "_run", lambda cmd: calls.append(cmd))
+    args = argparse.Namespace(name="t2", gallery=GALLERY, sessions=list(DATES), root=str(root), duration=20.0,
+                              start=["aaaa=0", "bbbb=0"], scan_cam="cam_02", class_size=4, min_group_frames=5,
+                              anchor=None, video=False, redo=None, func=None)
+    m.cmd_run(args)
+    summ = json.loads((suite / "summary.json").read_text(encoding="utf-8"))
+    assert summ["per_session"]["cccc3333"]["ok"] is False and summ["per_session"]["aaaa1111"]["ok"] is True
+    assert set(summ["cross_class"]["groups"]) == {"aaaa1111", "bbbb2222"}
+    assert summ["reid_weights"]["status"] in ("ok", "mismatch", "missing", "error")
+    assert "数据检查未通过" in (suite / "report.md").read_text(encoding="utf-8")
+    assert "redo" not in json.loads((suite / "suite.json").read_text(encoding="utf-8"))["config"]
+
+    import shutil
+
+    backup = tmp_path / "backup"
+    for kind in ("diag", "label"):
+        shutil.copytree(data / "outputs" / kind / "t2_cccc3333", backup / kind)
+    deleted = []
+
+    def rerun(cmd):  # the real tools would write these again; prove they were gone first
+        kind = "diag" if "diag_identity.py" in cmd[1] else "label"
+        out = data / "outputs" / kind / "t2_cccc3333"
+        deleted.append(not out.exists())
+        shutil.copytree(backup / kind, out)
+        calls.append(cmd)
+
+    monkeypatch.setattr(m, "_run", rerun)
+    args.redo = ["cccc"]
+    m.cmd_run(args)
+    assert deleted == [True, True]
+    assert len(calls) == 2 and "diag_identity.py" in calls[0][1] and "label_tracks.py" in calls[1][1]
+    assert (data / "outputs" / "diag" / "t2_aaaa1111" / "tracks.jsonl").is_file()  # others untouched

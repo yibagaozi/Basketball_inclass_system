@@ -302,22 +302,31 @@ def main() -> None:
     ap.add_argument("--duration", type=float, default=300.0, help="处理多少秒（默认 300）")
     ap.add_argument("--stride", type=int, default=1, help="每 N 帧处理一帧（默认 1，与直播一致）")
     ap.add_argument("--no-video", action="store_true", help="不输出标注视频（更快、更省空间）")
+    ap.add_argument("--seek", choices=["decode", "msec"], default="decode",
+                    help="定位到 --start 的方式：decode 逐帧跳过（默认，录像索引损坏也准确）；msec 容器定位（快，仅限修复过的录像）")
     ap.add_argument("--video-width", type=int, default=1280)
     args = ap.parse_args()
 
     files = {c: getattr(args, c) for c in POSE_CAMS if getattr(args, c)}
     if not files:
         sys.exit("至少给一路录像（--cam_01 / --cam_02 / --cam_03）")
-    caps, fps = {}, 0.0
+    from src.utils.video_io import seek_to
+
+    caps, fps, cam_fps = {}, 0.0, {}
     start = _parse_time(args.start)
     for cam, f in files.items():
         cap = cv2.VideoCapture(f)
         if not cap.isOpened():
             sys.exit(f"打不开 {cam}: {f}")
-        fps = fps or float(cap.get(cv2.CAP_PROP_FPS) or 15.0)
-        if start:
-            cap.set(cv2.CAP_PROP_POS_MSEC, start * 1000.0)
+        cam_fps[cam] = float(cap.get(cv2.CAP_PROP_FPS) or 15.0)
+        fps = fps or cam_fps[cam]
+        try:
+            seek_to(cap, start, cam_fps[cam], args.seek, label=cam)
+        except RuntimeError as exc:
+            sys.exit(str(exc))
         caps[cam] = cap
+    if len({round(v, 2) for v in cam_fps.values()}) > 1:
+        print(f"[diag] 注意：各机位帧率不同 {cam_fps}，时间按 {fps:.2f} fps 计", flush=True)
     stride = max(1, int(args.stride))
 
     gallery = EnrollmentGallery(args.gallery_session)

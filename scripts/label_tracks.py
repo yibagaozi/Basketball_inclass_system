@@ -40,6 +40,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from src.config import DATA  # noqa: E402
+from src.utils.video_io import seek_to  # noqa: E402
 
 CAMS = ("cam_01", "cam_02", "cam_03")
 TILE_W, TILE_H = 96, 192
@@ -103,7 +104,8 @@ def _crop(bgr: np.ndarray, bbox: list[float]) -> np.ndarray | None:
 
 
 def extract(tl: dict[str, dict], files: dict[str, str], start: float, stride: int,
-            embedder: Any, samples: list | None = None) -> tuple[dict[str, np.ndarray], dict[str, list]]:
+            embedder: Any, samples: list | None = None, seek: str = "decode"
+            ) -> tuple[dict[str, np.ndarray], dict[str, list]]:
     """Read each video once (same frame timing as diag_identity) and embed sampled boxes.
 
     ``samples`` (optional) collects every embedded sample as (track key, t, box height, embedding).
@@ -122,8 +124,10 @@ def extract(tl: dict[str, dict], files: dict[str, str], start: float, stride: in
         if not cap.isOpened():
             sys.exit(f"打不开 {cam}: {files[cam]}")
         fps = float(cap.get(cv2.CAP_PROP_FPS) or 15.0)
-        if start:
-            cap.set(cv2.CAP_PROP_POS_MSEC, start * 1000.0)
+        try:
+            seek_to(cap, start, fps, seek, label=cam)
+        except RuntimeError as exc:
+            sys.exit(str(exc))
         t_end = max(need)
         k_step = 0
         left = len(need)
@@ -290,7 +294,7 @@ def cmd_prepare(args: argparse.Namespace) -> None:
     t0 = time.time()
     samples: list = []
     feats, crops = extract(tl, files, _parse_time(args.start), max(1, args.stride), create_body_embedder(),
-                           samples=samples)
+                           samples=samples, seek=getattr(args, "seek", "decode"))
     groups = group_tracklets(sorted(tl), feats, tl, args.thr)
     dim = len(next(iter(feats.values()))) if feats else 512
     np.savez_compressed(
@@ -525,6 +529,7 @@ def main() -> None:
     p.add_argument("--thr", type=float, default=0.72, help="分组阈值（身体相似度，默认 0.72）")
     p.add_argument("--gallery", default=None, help="注册库 id：生成 students.jpg 缩略图方便对照")
     p.add_argument("--force", action="store_true", help="覆盖已有标注")
+    p.add_argument("--seek", choices=["decode", "msec"], default="decode", help="与诊断时相同的 --seek")
     g = sub.add_parser("regroup", help="换阈值重新分组（不读录像）")
     g.add_argument("--run", required=True)
     g.add_argument("--thr", type=float, required=True)

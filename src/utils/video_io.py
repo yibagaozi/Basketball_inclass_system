@@ -120,3 +120,28 @@ def create_video_writer(path: str | Path, fps: float, frame_size: tuple[int, int
             frame_size,
         )
         return writer, "mp4v"
+
+
+def seek_to(cap, start_sec: float, fps: float, mode: str = "decode", label: str = "") -> int:
+    """Position ``cap`` at ``start_sec``; returns the number of frames skipped (0 for ``msec``).
+
+    ``decode`` (default): read and drop round(start_sec * fps) frames, so time means
+    frame index / fps. Slower, but exact even on recordings whose index or timestamps
+    are broken (ffmpeg killed mid-recording), where ``CAP_PROP_POS_MSEC`` can land
+    somewhere else entirely. ``msec``: the container seek (fast; fine on remuxed files).
+    """
+    import cv2
+
+    if start_sec <= 0:
+        return 0
+    if mode == "msec":
+        cap.set(cv2.CAP_PROP_POS_MSEC, start_sec * 1000.0)
+        return 0
+    n = int(round(start_sec * fps))
+    step = max(1, int(fps * 600))
+    for i in range(n):
+        if not cap.grab():
+            raise RuntimeError(f"{label} 录像只有 {i} 帧（{i / fps / 60:.1f} 分钟），到不了 {start_sec / 60:.1f} 分钟")
+        if label and i and i % step == 0:
+            print(f"  [seek] {label} 已跳过 {i / fps / 60:.0f}/{start_sec / 60:.0f} 分钟", flush=True)
+    return n
