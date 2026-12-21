@@ -85,12 +85,15 @@ def replay_actions(
     cfg: dict[str, Any] | None = None,
     round_ms: float = 600.0,
     action_types: Any = None,
+    staff_ids: Any = None,
     progress: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Returns {events: [action events], boxes: {cam_03 frame boxes by time}, settings}.
 
     Each event is the live ``action_finalized`` message plus ``replay`` metadata
     (emit time, track ids of the actor on cam_03 during the action).
+
+    ``staff_ids``: the gallery's staff (``staff.json``), skipped as live skips them.
     """
     if cfg is None:
         from src.streaming.live_config import load_live_config
@@ -101,6 +104,8 @@ def replay_actions(
         allowed = parse_action_types(action_types)
         st["action_types"] = sorted(allowed) if allowed is not None else None
     allowed_types = frozenset(st["action_types"]) if st["action_types"] is not None else None
+    staff = frozenset(str(x) for x in staff_ids or ())
+    st["staff_ids"] = sorted(staff)
     split: dict[str, Any] = {}
     offs = normalize_offsets(offsets_ms or {})
     rings = {c: TimestampRingBuffer(capacity_ms=st["capacity_ms"]) for c in CAMS}
@@ -127,6 +132,7 @@ def replay_actions(
                 pose_items, ball_items, cache=cache, window_ms=st["detect_window_ms"] or None,
                 min_items=st["detect_min_items"], pre_ms=st["pre_ms"], post_ms=st["post_ms"],
                 allowed_types=allowed_types, split_hops=st["split_hops"], stats=split,
+                exclude_ids=staff,
             )
         except Exception as exc:  # live logs and carries on
             if progress:

@@ -474,6 +474,30 @@ def test_build_with_the_class_action_types(review_data):
     assert json.loads((out / "actions.json").read_text(encoding="utf-8"))["counts"] == {"free_throw": 4}
 
 
+def test_build_skips_the_teacher(review_data):
+    from src.identity.enrollment import write_staff_ids
+
+    data, B = review_data
+    quiet = lambda m: None
+    run_p = data / "outputs" / "diag" / "s1_909104f8" / "run.json"
+    run = json.loads(run_p.read_text(encoding="utf-8"))
+    run_p.write_text(json.dumps({**run, "gallery": "lesson1"}), encoding="utf-8")
+    out = B.build("s1_909104f8", calib="none", per_type=3, skip_cards=True, log=quiet)
+    assert json.loads((out / "actions.json").read_text(encoding="utf-8"))["counts"] == {"free_throw": 4}
+    # stu_01 (the one shooting) is marked as the teacher in the diagnosis's gallery → replay redone, no actions
+    write_staff_ids(data / "enrollment" / "lesson1", ["stu_01"])
+    B.build("s1_909104f8", calib="none", per_type=3, skip_cards=True, log=quiet)
+    built = json.loads((out / "build.json").read_text(encoding="utf-8"))
+    assert built["result"]["events"] == 0 and built["result"]["staff"] == ["stu_01"]
+    assert json.loads((out / "replay.json").read_text(encoding="utf-8"))["staff_ids"] == ["stu_01"]
+    write_staff_ids(data / "enrollment" / "lesson1", [])
+    B.build("s1_909104f8", calib="none", per_type=3, skip_cards=True, log=quiet)
+    assert json.loads((out / "actions.json").read_text(encoding="utf-8"))["counts"] == {"free_throw": 4}
+    (data / "enrollment" / "lesson1" / "staff.json").write_text("{oops", encoding="utf-8")
+    with pytest.raises(SystemExit):
+        B.build("s1_909104f8", calib="none", per_type=3, skip_cards=True, log=quiet)
+
+
 def test_review_cli_roster_and_rebuild_keeps_clips(review_data, tmp_path, monkeypatch, capsys):
     data, B = review_data
     import importlib.util
@@ -536,7 +560,7 @@ def test_rebuild_sets_aside_results_of_other_cards_and_actions(review_data):
 def test_diag_saves_poses_and_pieces(tmp_path, monkeypatch):
     import tests.test_diag_identity as T
     import src.streaming.live_perception as lp
-    from src.identity.enrollment import EnrollmentGallery
+    from src.identity.enrollment import EnrollmentGallery, write_staff_ids
 
     monkeypatch.setattr(config, "DATA", tmp_path)
     diag = T._load()
@@ -559,6 +583,7 @@ def test_diag_saves_poses_and_pieces(tmp_path, monkeypatch):
         cv2.rectangle(img, (x, 80), (x + 70, 300), bgr, -1)
         g.add_body_sample(sid, img, [x, 80, x + 70, 300])
         g.save_meta(sid, name)
+    write_staff_ids(g.root, ["stu_01"])
     vids = {}
     for cam in ("cam_01", "cam_03"):
         vids[cam] = tmp_path / f"{cam}.avi"
@@ -580,6 +605,7 @@ def test_diag_saves_poses_and_pieces(tmp_path, monkeypatch):
     meta = json.loads((out / "run.json").read_text(encoding="utf-8"))
     assert meta["poses"] and meta["pieces"] and meta["frame_size"]["cam_03"] == [640, 360]
     assert meta["files"]["cam_03"] == str(vids["cam_03"]) and meta["rtmw_cameras"] == ["cam_03"]
+    assert "stu_01（教师 " in (out / "report.md").read_text(encoding="utf-8")
     shutil.rmtree(out)
     monkeypatch.setattr(sys, "argv", ["diag", "--gallery-session", "lesson1", "--name", "p2", "--no-video",
                                       "--cam_03", str(vids["cam_03"]), "--duration", "1", "--save-poses"])

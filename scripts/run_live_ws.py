@@ -6,6 +6,7 @@
   sync       开课人工同步 GUI → camera_time_offsets_ms（锚点 cam_03=0）
   calibrate  从四路各抽一帧 → 标注+solve（本堂目录，默认不覆盖 v2/v3）
   enroll     注册机位直播预览，正面顺序注册（不落 mp4）；--video 改从本地视频注册
+  staff      把注册库里的某人标为教师：照常参与身份匹配，但不识别其动作（直播中改动几秒内生效）
   run        拉流推理，动作 finalize 时广播一条 JSON；断流重连沿用启动 offsets
   setup      sync → calibrate → enroll（需 DISPLAY）
 
@@ -52,6 +53,21 @@ def _live_dir(session_id: str) -> Path:
     d = SRC_ROOT / "data" / "outputs" / "live" / session_id
     d.mkdir(parents=True, exist_ok=True)
     return d
+
+
+def _gallery_root(session_id: str) -> Path:
+    return SRC_ROOT / "data" / "enrollment" / session_id
+
+
+def _write_enrollment_doc(session_id: str, doc: dict, staff) -> Path:
+    """enrollment.json for the edge binding page: staff_ids marks the teacher, who is listed too."""
+    ids = list(doc.get("student_ids") or [])
+    root = _gallery_root(session_id)
+    ids += [s for s in sorted(staff) if s not in ids and (root / s).is_dir()]
+    doc = {**doc, "student_ids": ids, "staff_ids": sorted(staff)}
+    meta = _live_dir(session_id) / "enrollment.json"
+    meta.write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8")
+    return meta
 
 
 def _urls(args: argparse.Namespace) -> dict[str, str]:
@@ -150,12 +166,60 @@ def cmd_enroll(args: argparse.Namespace) -> None:
             preview_dir=preview_dir,
         )
         doc_source = {}
-    meta = _live_dir(sid) / "enrollment.json"
-    meta.write_text(
-        json.dumps({**doc, "student_ids": ids, "enroll_camera": cam, **doc_source}, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+    meta = _write_enrollment_doc(
+        sid, {**doc, "student_ids": ids, "enroll_camera": cam, **doc_source}, _staff_after_enroll(sid, ids))
     print(f"enroll → {ids}  {meta}", flush=True)
+
+
+def _staff_after_enroll(session_id: str, ids: list[str]) -> frozenset[str]:
+    """Ids just (re)enrolled may be someone else now: their teacher mark is dropped."""
+    from src.identity.enrollment import read_staff_ids, write_staff_ids
+
+    root = _gallery_root(session_id)
+    try:
+        cur = read_staff_ids(root)
+    except ValueError as exc:
+        print(f"警告：教师标记文件读不了，未改动：{exc}", flush=True)
+        return frozenset()
+    redone = cur & set(ids)
+    if redone:
+        write_staff_ids(root, cur - redone)
+        print(f"注意：{', '.join(sorted(redone))} 刚重新注册，可能已不是原来的人，教师标记已取消；"
+              "请在绑定页重新标记（或 run_live_ws.py staff）。", flush=True)
+    return cur - redone
+
+
+def cmd_staff(args: argparse.Namespace) -> None:
+    """Mark / unmark enrolled people as staff (teacher): data/enrollment/<lesson>/staff.json."""
+    from src.identity.enrollment import read_staff_ids, write_staff_ids
+
+    sid = str(args.session)
+    root = _gallery_root(sid)
+    if not root.is_dir():
+        raise SystemExit(f"注册库不存在：{root}")
+    people = sorted(p.name for p in root.iterdir() if p.is_dir())
+    try:
+        cur = read_staff_ids(root)
+    except ValueError as exc:
+        if not args.clear:
+            raise SystemExit(f"教师标记文件读不了（可加 --clear 重置）：{exc}") from exc
+        cur = frozenset()
+    ids = set(args.ids or [])
+    if args.clear:
+        new = set()
+    elif args.remove:
+        new = set(cur) - ids
+    else:
+        missing = sorted(ids - set(people))
+        if missing:
+            raise SystemExit(f"注册库里没有：{', '.join(missing)}（共 {len(people)} 人：{', '.join(people)}）")
+        new = set(cur) | ids
+    if new != cur or args.clear:
+        write_staff_ids(root, new)
+    meta = _live_dir(sid) / "enrollment.json"
+    if meta.is_file():  # the binding page shows the mark
+        _write_enrollment_doc(sid, json.loads(meta.read_text(encoding="utf-8")), new)
+    print(f"教师（不做动作识别）：{', '.join(sorted(new)) or '无'}  ← {root / 'staff.json'}", flush=True)
 
 
 def cmd_run(args: argparse.Namespace) -> None:
@@ -268,6 +332,13 @@ def main() -> None:
     s.add_argument("--realtime", action="store_true",
                    help="配合 --video：按视频帧率实时回放（模拟直播采集；默认尽快处理）")
     s.set_defaults(func=cmd_enroll)
+
+    s = sub.add_parser("staff", help="把注册库里的人标为教师（照常匹配身份，不识别动作）")
+    s.add_argument("--session", required=True, help="课程 id（注册库 data/enrollment/<课程id>）")
+    s.add_argument("ids", nargs="*", help="注册编号，如 stu_03；不写 = 只显示当前标记")
+    s.add_argument("--remove", action="store_true", help="取消这些人的教师标记")
+    s.add_argument("--clear", action="store_true", help="清空全部教师标记")
+    s.set_defaults(func=cmd_staff)
 
     s = sub.add_parser("run", help="推理 + WebSocket")
     _add_common(s)

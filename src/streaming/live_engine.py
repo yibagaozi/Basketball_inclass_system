@@ -14,7 +14,7 @@ from typing import Any
 
 from src.acquisition.rtsp import LiveFrame, MultiRtspCapture
 from src.action.registry import parse_action_types
-from src.identity.enrollment import EnrollmentGallery
+from src.identity.enrollment import STAFF_FILE, EnrollmentGallery, read_staff_ids
 from src.streaming.clock import CAMS, capture_now_ms, common_ms, load_sync_doc, normalize_offsets
 from src.streaming.events import build_action_event
 from src.streaming.fast_path import TimestampRingBuffer
@@ -138,6 +138,14 @@ class LiveEngine:
                 global_map[sid] = str(gid)
         self._gallery_session = gid_session
         self._gallery_size = len(gallery.list_students())
+        # Staff (teacher) enrolled with the class: still matched, so they are not taken for
+        # a student, but never given actions. staff.json is re-read when it changes (the
+        # binding page can mark the teacher while the class runs).
+        self._staff_path = gallery.root / STAFF_FILE
+        self._staff_stamp: tuple[int, int] | None = None
+        self._staff_checked = 0.0
+        self.staff_ids: frozenset[str] = frozenset()
+        self._refresh_staff(force=True)
         ball_cfg = self.cfg.get("ball") or {}
         self.perception = LivePerception(
             gid_session, self.rings, gallery=gallery, global_map=global_map,
@@ -321,6 +329,7 @@ class LiveEngine:
             )
         if len(pose_ring) < 20:
             return
+        self._refresh_staff()
         # Inference threads keep pushing: work on one snapshot per pass
         pose_items = pose_ring.snapshot()
         ball_items = ball_ring.snapshot()
@@ -335,6 +344,7 @@ class LiveEngine:
                 post_ms=self.window_post_ms,
                 allowed_types=self.allowed_types,
                 split_hops=self.split_hops,
+                exclude_ids=self.staff_ids,
             )
         except Exception as exc:
             self._log_error("detect_error", exc)
@@ -355,6 +365,34 @@ class LiveEngine:
                 # one bad candidate must not cost the others (or the thread)
                 self._log_error("emit_error", exc, action_type=cand.get("action_type"),
                                 student_id=cand.get("student_id"))
+
+    def _refresh_staff(self, force: bool = False) -> None:
+        """Pick up staff.json changes (checked at most every 2 s; read only when it changed)."""
+        now = time.monotonic()
+        if not force and now - self._staff_checked < 2.0:
+            return
+        self._staff_checked = now
+        try:
+            st = self._staff_path.stat()
+            stamp = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            stamp = None
+        if not force and stamp == self._staff_stamp:
+            return
+        try:
+            ids = read_staff_ids(self._staff_path.parent)
+        except (OSError, ValueError) as exc:  # keep the previous list; retried when the file changes
+            self._staff_stamp = stamp
+            self._log_error("staff_error", exc)
+            return
+        self._staff_stamp = stamp
+        if ids != self.staff_ids or force:
+            changed = not force
+            self.staff_ids = ids
+            if ids or changed:
+                print(f"  [live] 教师（不做动作识别）：{', '.join(sorted(ids)) or '无'}", flush=True)
+            if changed:
+                self.metrics.event("staff_changed", force=True, staff_ids=sorted(ids))
 
     def _emit_candidate(self, cand: dict[str, Any], now_ms: float | None) -> None:
         end_ms = cand.get("end_ms")
@@ -446,6 +484,7 @@ class LiveEngine:
             detect_window_ms=self.detect_window_ms, post_delay_ms=self.post_delay_ms,
             action_types=sorted(self.allowed_types) if self.allowed_types is not None else None,
             split_hops=self.split_hops,
+            staff_ids=sorted(self.staff_ids),
             feature_interval=self.perception._feat_every,
             rtmw_cameras=sorted(self.perception._rtmw_cams) if self.perception._rtmw_cams is not None else None,
             interval_s=self.metrics.interval_s,

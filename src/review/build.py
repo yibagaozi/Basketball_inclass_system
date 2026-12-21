@@ -94,6 +94,18 @@ def _norm_box(b: list[float], w: int, h: int) -> list[float]:
     return [round(b[0] / w, 4), round(b[1] / h, 4), round(b[2] / w, 4), round(b[3] / h, 4)]
 
 
+def gallery_staff(gallery: str | None) -> frozenset[str]:
+    """The diagnosis gallery's staff (teacher) ids: ``data/enrollment/<gallery>/staff.json``."""
+    if not gallery:
+        return frozenset()
+    from src.identity.enrollment import read_staff_ids
+
+    try:
+        return read_staff_ids(DATA / "enrollment" / str(gallery))
+    except ValueError as exc:
+        raise SystemExit(f"教师标记文件读不了：{exc}") from exc
+
+
 def build_actions(ddir: Path, out: Path, info: dict[str, Any], run_meta: dict[str, Any], *,
                   calib_dir: Path | None, offsets: dict[str, float] | None, checkpoints: str | None,
                   per_type: int, pad_s: float, ffmpeg: str | None, force: bool, round_ms: float,
@@ -107,6 +119,7 @@ def build_actions(ddir: Path, out: Path, info: dict[str, Any], run_meta: dict[st
     if not poses.is_file():
         log(f"没有 {poses}（诊断时要加 --save-poses），跳过动作")
         return {"actions": 0}
+    staff = gallery_staff(run_meta.get("gallery"))
     all_path = out / "actions_all.jsonl"
     box_path = out / "boxes_cam03.json"
     rep_path = out / "replay.json"
@@ -114,12 +127,14 @@ def build_actions(ddir: Path, out: Path, info: dict[str, Any], run_meta: dict[st
     inputs = _key({"poses": str(poses.resolve()), "size": st.st_size, "mtime": int(st.st_mtime),
                    "calib": str(calib_dir) if calib_dir else None, "offsets": offsets, "roundMs": round_ms,
                    "actionTypes": sorted(parse_action_types(action_types) or []) if action_types else None,
-                   "code": code_key()})
+                   "staff": sorted(staff), "code": code_key()})
     cached = json.loads(rep_path.read_text(encoding="utf-8")).get("inputs") if rep_path.is_file() else None
     if force or not all_path.is_file() or not box_path.is_file() or cached != inputs:
         log(f"复现动作识别（标定 {calib_dir or '无 → 无角度、无提示'}）…")
+        if staff:
+            log(f"教师（不做动作识别）：{', '.join(sorted(staff))}")
         res = replay_actions(poses, session_id=info["id"], calib_dir=calib_dir, offsets_ms=offsets,
-                             round_ms=round_ms, action_types=action_types, progress=log)
+                             round_ms=round_ms, action_types=action_types, staff_ids=staff, progress=log)
         write_events(all_path, res["events"])
         box_path.write_text(json.dumps({"boxes": res["boxes"]}, separators=(",", ":")), encoding="utf-8")
         rep_path.write_text(json.dumps({**res["settings"], "inputs": inputs}, ensure_ascii=False, indent=1),
@@ -206,7 +221,7 @@ def build_actions(ddir: Path, out: Path, info: dict[str, Any], run_meta: dict[st
     (out / "actions.json").write_text(json.dumps(doc, ensure_ascii=False, indent=1), encoding="utf-8")
     rep = json.loads(rep_path.read_text(encoding="utf-8")) if rep_path.is_file() else {}
     return {"actions": len(acts), "events": len(events), "counts": doc["counts"],
-            "actionTypes": rep.get("action_types"), "hops": rep.get("hops"),
+            "actionTypes": rep.get("action_types"), "hops": rep.get("hops"), "staff": rep.get("staff_ids"),
             "withClip": sum(1 for a in acts if a["clip"]), "withCues": sum(1 for a in acts if a["cues"])}
 
 

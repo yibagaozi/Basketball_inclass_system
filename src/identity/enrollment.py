@@ -13,6 +13,46 @@ from src.identity.embedders import BodyEmbedder, FaceEmbedder, create_body_embed
 
 _UNSET = object()
 
+# Staff (teacher, coach...) enrolled with the class: next to the stu_XX/ dirs of the gallery.
+# They stay in the gallery so the tracker matches them to themselves instead of to the
+# nearest student, but no actions are detected for them. ASCII JSON: {"staff_ids": [...]}.
+STAFF_FILE = "staff.json"
+
+
+def read_staff_ids(gallery_root: Path) -> frozenset[str]:
+    """Ids marked as staff in this gallery (empty when there is no staff.json).
+
+    Raises ValueError for a file that is not {"staff_ids": [...]} (or a bare list)."""
+    p = Path(gallery_root) / STAFF_FILE
+    try:
+        raw = p.read_bytes()
+    except FileNotFoundError:
+        return frozenset()
+    try:
+        doc = json.loads(raw.decode("utf-8-sig"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ValueError(f"{p}: {exc}") from exc
+    ids = doc.get("staff_ids") if isinstance(doc, dict) else doc
+    if ids is None:
+        ids = []
+    if not isinstance(ids, list):
+        raise ValueError(f"{p}: staff_ids should be a list of ids")
+    return frozenset(str(s) for s in ids if s)
+
+
+def write_staff_ids(gallery_root: Path, ids) -> Path:
+    """Replace the staff list (sorted, ASCII). An empty list removes the file."""
+    p = Path(gallery_root) / STAFF_FILE
+    ids = sorted({str(s) for s in ids if s})
+    if not ids:
+        p.unlink(missing_ok=True)
+        return p
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(p.name + ".tmp")  # the live engine may read it at any moment
+    tmp.write_text(json.dumps({"staff_ids": ids}, indent=2) + "\n", encoding="ascii")
+    tmp.replace(p)
+    return p
+
 
 class EnrollmentGallery:
     """Per-session gallery (npy samples on disk).
@@ -115,6 +155,10 @@ class EnrollmentGallery:
         if not self.root.exists():
             return []
         return sorted(p.name for p in self.root.iterdir() if p.is_dir())
+
+    def staff_ids(self) -> frozenset[str]:
+        """Enrolled people marked as staff (``staff.json``): matched, never given actions."""
+        return read_staff_ids(self.root)
 
     def save_meta(self, student_id: str, display_name: str, extra: dict | None = None) -> None:
         d = self.student_dir(student_id)

@@ -368,6 +368,12 @@ def main() -> None:
     if not students:
         sys.exit(f"注册库为空：{DATA / 'enrollment' / args.gallery_session}")
     names = {s: str((gallery.load_student(s).get("meta") or {}).get("display_name") or "") for s in students}
+    try:
+        staff = gallery.staff_ids()
+    except ValueError as exc:
+        sys.exit(f"教师标记文件读不了：{exc}")
+    for s in staff & set(names):  # the report says who is the teacher
+        names[s] = "教师" if names[s] in ("", s) else f"教师 {names[s]}"
     rings = {c: TimestampRingBuffer() for c in CAMS}
     rtmw = _rtmw_cameras(args.rtmw_cameras, args.save_poses)
     per = LivePerception(args.gallery_session, rings, gallery=gallery, rtmw_cameras=rtmw)

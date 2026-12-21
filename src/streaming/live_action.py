@@ -483,6 +483,7 @@ def detect_live_actions(
     allowed_types: frozenset[str] | None = None,
     split_hops: bool = True,
     stats: dict[str, Any] | None = None,
+    exclude_ids: frozenset[str] | None = None,
 ) -> list[dict[str, Any]]:
     """cam_03 pose + cam_04 ball → action candidates (not yet WS-emitted).
 
@@ -509,12 +510,18 @@ def detect_live_actions(
     (``_is_hop``) and each piece is searched on its own, so one action never mixes two
     people's skeletons. ``stats`` (optional): ``stats["hops"]`` collects (student, first
     frame after the cut) for every cut made.
+
+    ``exclude_ids``: enrolled people who are not students (the teacher: the gallery's
+    ``staff.json``). They are never searched, and never replaced by the unidentified
+    fallback either.
     """
     pose_ring = ring_items(pose_ring)
     ball_ring = ring_items(ball_ring)
     ids = student_ids or list_student_ids(pose_ring)
     if not ids:
         ids = [None]  # type: ignore[list-item]
+    if exclude_ids:  # after the fallback: a ring with only the teacher identified gives nothing
+        ids = [sid for sid in ids if sid not in exclude_ids]
     breaks: dict[str, list[int]] | None = {} if split_hops else None
     named = _student_frames(pose_ring, [sid for sid in ids if sid], breaks)  # keypoints converted after the window cut
     if cache is not None:
