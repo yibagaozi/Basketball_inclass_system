@@ -227,6 +227,29 @@ def test_build_cards_filters_short_and_precomputes_split():
     assert big["durS"] == pytest.approx(8 * 3.0 - 0.1 + 1 / 15 - (7 * 0.0), abs=0.6)
 
 
+def test_track_chain_keeps_one_person_in_one_card():
+    """Front and back of one person (cos 0.6 < thr) on one track → one card; a track whose id
+    swaps to someone else (appearance jump) is cut there."""
+    front, back = _unit([1, 0, 0, 0]), _unit([0.6, 0.8, 0, 0])
+    other, someone = _unit([0, 0, 1, 0]), _unit([0, 0, 0.3, 0.95])  # cos(other, someone) ≈ 0.3
+    pieces = []
+
+    def add(cam, tid, t, feat):
+        pieces.append({"cam": cam, "track_id": tid, "t0": t, "t1": t + 2.9, "n": 44, "best_t": t + 1,
+                       "bbox": [0, 0, 50, 200], "sid": None, "img": f"{cam}_{tid}_{t:.0f}.jpg",
+                       "quality": 1.0, "feat": feat})
+    for k in range(6):  # one track, turning around every 3 s
+        add("cam_03", 1, 3.0 * k, front if k % 2 == 0 else back)
+    for k in range(6):  # track 2: one person for 9 s, then the tracker swaps to someone else
+        add("cam_01", 2, 3.0 * k, someone if k < 3 else other)
+    plain = C.build_cards(pieces, frame_s=1 / 15, thr=0.7, min_card_s=5.0, link_thr=None)
+    chained = C.build_cards(pieces, frame_s=1 / 15, thr=0.7, min_card_s=5.0, link_thr=0.5)
+    sets = lambda r: sorted(sorted(r["nodes"][c]["pieces"]) for c in r["cards"])  # noqa: E731
+    assert len(plain["cards"]) > len(chained["cards"])
+    assert sets(chained) == [[0, 1, 2, 3, 4, 5], [6, 7, 8], [9, 10, 11]]  # turning person: one card; cut at the swap
+    assert chained["stats"]["links"] == 5 + 4  # track 2: 2 + 2, none across the swap
+
+
 # ------------------------------------------------------------------ roster
 
 
@@ -317,6 +340,25 @@ def test_replay_reports_each_shot_once(tmp_path):
     assert track and {b["track"] for b in track} == {1}
 
 
+def test_box_follows_one_person_when_the_id_hops():
+    from src.review.replay import main_track, track_boxes
+
+    # stu_01 is on track 5 for most of the action, hops to track 9 for 0.4 s; track 5 keeps going as stu_07
+    boxes = []
+    for k in range(40):
+        t = 1000.0 + 100.0 * k
+        a = ("stu_01", 5, [10, 10, 50, 120]) if not 20 <= k < 24 else ("stu_07", 5, [10, 10, 50, 120])
+        b = ("stu_01", 9, [300, 10, 340, 120]) if 20 <= k < 24 else ("stu_03", 9, [300, 10, 340, 120])
+        boxes.append((t, [a, b]))
+    main, carried = main_track(boxes, "stu_01", 1500.0, 4500.0, at_ms=3000.0)
+    assert main == 5 and carried == {5: 27, 9: 4}
+    tb = track_boxes(boxes, main, 1000.0, 4900.0)
+    assert len(tb) == 40 and {b["bbox"][0] for b in tb} == {10}
+    assert main_track(boxes, "stu_99", 1500.0, 4500.0) == (None, {})
+    tie = [(1000.0, [("s", 1, [0, 0, 1, 1])]), (1100.0, [("s", 2, [0, 0, 1, 1])])]
+    assert main_track(tie, "s", 0.0, 2000.0, at_ms=1090.0)[0] == 2
+
+
 @pytest.fixture()
 def review_data(tmp_path, monkeypatch):
     import src.review.build as B
@@ -341,6 +383,7 @@ def test_build_page_serve_and_collect(review_data):
     assert acts["counts"] == {"free_throw": 4} and len(acts["actions"]) == 3  # sampled down to --per-type
     a = acts["actions"][0]
     assert a["rules"] is True and a["cues"] == [] and a["anglePhases"] == 0 and a["box"]
+    assert a["mainTrack"] == 1 and a["tracks"] == [1]
     assert all(0 <= v <= 1 for b in a["box"] for v in b[1:])
     if ff:
         assert a["clip"] == "clips/A0001.mp4" and (out / a["clip"]).stat().st_size > 0
@@ -408,6 +451,7 @@ def test_build_page_serve_and_collect(review_data):
     assert s["confusion"] == {"free_throw": {"jump_shot": 1}}
     assert s["checkpoints"]["ft.load.knee"] == {"judged": 1, "ok": 0, "reasons": {"说法不清": 1}}
     assert s["no_cue_answers"] == {"free_throw:yes": 1}
+    assert s["identity_in_action"] == {"single": {"judged": 3, "type_ok": 2}}
     truth = (root / "_summary" / "identity_truth.csv").read_text(encoding="utf-8-sig").splitlines()
     assert len(truth) - 1 == len(cards["nodes"][p1]["pieces"]) and "2024210301" in truth[1]
 

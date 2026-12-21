@@ -51,9 +51,11 @@ def collect(root: Path) -> dict[str, Any]:
     per_cp: dict[str, Counter] = defaultdict(Counter)
     reasons: dict[str, Counter] = defaultdict(Counter)
     need = Counter()
+    mixed: dict[str, Counter] = defaultdict(Counter)  # judged actions by whether the id hopped between people
     classes = []
     for d in sorted(p for p in root.iterdir() if p.is_dir() and not p.name.startswith("_")):
         b, r, cards = pick_doc(d, "bindings"), pick_doc(d, "ratings"), _read(d / "cards.json")
+        acts = {a["id"]: a for a in (_read(d / "actions.json") or {}).get("actions") or []}
         if not b and not r:
             continue
         les = (b or r or {}).get("lesson") or {}
@@ -80,8 +82,13 @@ def collect(root: Path) -> dict[str, Any]:
                 confusion[t][v] += 1
             if v == "ok" and not x.get("cues") and x.get("needCue"):
                 need[f"{t}:{x['needCue']}"] += 1
+            people = len((acts.get(x.get("actionId")) or {}).get("tracks") or []) or None
+            if people:
+                m = mixed["single" if people == 1 else "mixed"]
+                m["judged"] += 1
+                m["type_ok"] += int(v == "ok")
             base = {"class": d.name, "action": x.get("actionId"), "start_s": x.get("startS"), "algo_type": t,
-                    "verdict": v, "need_cue": x.get("needCue") or ""}
+                    "verdict": v, "need_cue": x.get("needCue") or "", "people_in_action": people or ""}
             if not x.get("cues"):
                 rating_rows.append({**base, "checkpoint": "", "kind": "", "value": "", "text": "", "ok": "", "why": ""})
             for c in x.get("cues") or []:
@@ -106,6 +113,7 @@ def collect(root: Path) -> dict[str, Any]:
         "confusion": {t: dict(c) for t, c in confusion.items()},
         "checkpoints": {k: {**dict(c), "reasons": dict(reasons[k])} for k, c in per_cp.items()},
         "no_cue_answers": dict(need),
+        "identity_in_action": {k: dict(c) for k, c in mixed.items()},  # mixed = id on >1 person during the action
         "truth_pieces": len(truth_rows),
     }
     (out / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=1), encoding="utf-8")

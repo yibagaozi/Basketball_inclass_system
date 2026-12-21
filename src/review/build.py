@@ -100,7 +100,7 @@ def build_actions(ddir: Path, out: Path, info: dict[str, Any], run_meta: dict[st
                   log: Callable[[str], None]) -> dict[str, Any]:
     from src.review.clips import cut_clips
     from src.review.cues import evaluate, has_rules, load_checkpoints
-    from src.review.replay import actor_track, replay_actions, write_events
+    from src.review.replay import actor_track, main_track, replay_actions, track_boxes, write_events
 
     poses = ddir / "poses.jsonl.gz"
     if not poses.is_file():
@@ -140,14 +140,18 @@ def build_actions(ddir: Path, out: Path, info: dict[str, Any], run_meta: dict[st
         s0, s1 = float(e.get("start_ms") or 0.0), float(e.get("end_ms") or e.get("start_ms") or 0.0)
         c0, c1 = max(0.0, s0 / 1000.0 - pad_s), s1 / 1000.0 + pad_s
         ev = evaluate(cat, e)
-        track = actor_track(boxes, e.get("student_id"), c0 * 1000.0, c1 * 1000.0, times)
+        # the box follows one person: the track that carried the student id longest during the action
+        main, carried = main_track(boxes, e.get("student_id"), s0, s1, times, at_ms=e.get("release_ms"))
+        track = (track_boxes(boxes, main, c0 * 1000.0, c1 * 1000.0, times) if main is not None
+                 else actor_track(boxes, e.get("student_id"), c0 * 1000.0, c1 * 1000.0, times))
         acts.append({
             "id": aid, "eventId": e.get("action_id"), "type": e.get("action_type"),
             "startS": round(s0 / 1000.0, 2), "endS": round(s1 / 1000.0, 2),
             "releaseS": None if e.get("release_ms") is None else round(e["release_ms"] / 1000.0, 2),
             "conf": e.get("confidence"), "sid": e.get("student_id"),
             "identity": (e.get("identity") or {}).get("confidence"),
-            "tracks": sorted({b["track"] for b in track if b["track"] is not None}),
+            "mainTrack": main,
+            "tracks": sorted(carried),  # people (cam_03 tracks) the id was on during the action; >1 = mixed
             "phases": [{"name": p.get("name"), "label": PHASES.get(p.get("name"), p.get("name")),
                         "s": None if p.get("start_ms") is None else round(p["start_ms"] / 1000.0, 2),
                         "e": None if p.get("end_ms") is None else round(p["end_ms"] / 1000.0, 2)}
@@ -201,6 +205,7 @@ def build_actions(ddir: Path, out: Path, info: dict[str, Any], run_meta: dict[st
 
 
 def build_cards_dir(ddir: Path, out: Path, run_meta: dict[str, Any], *, thr: float, min_card_s: float,
+                    link_thr: float | None = 0.5,
                     log: Callable[[str], None]) -> dict[str, Any]:
     from src.review.cards import build_cards
     from src.review.store import load_pieces
@@ -210,7 +215,7 @@ def build_cards_dir(ddir: Path, out: Path, run_meta: dict[str, Any], *, thr: flo
         return {"cards": 0}
     pieces = load_pieces(ddir)
     frame_s = float(run_meta.get("stride") or 1) / float(run_meta.get("fps") or 15.0)
-    res = build_cards(pieces, frame_s=frame_s, thr=thr, min_card_s=min_card_s)
+    res = build_cards(pieces, frame_s=frame_s, thr=thr, min_card_s=min_card_s, link_thr=link_thr)
     img = out / "img"
     img.mkdir(parents=True, exist_ok=True)
     used = set()
@@ -298,7 +303,8 @@ def write_root_index(root: Path) -> None:
 
 def build(run: str, *, name: str | None = None, calib: str | None = "auto", sync_json: str | None = None,
           checkpoints: str | None = None, per_type: int = 40, pad_s: float = 1.5, card_thr: float = 0.7,
-          min_card_s: float = 15.0, ffmpeg: str | None = None, force: bool = False, round_ms: float = 600.0,
+          min_card_s: float = 15.0, link_thr: float | None = 0.5, ffmpeg: str | None = None,
+          force: bool = False, round_ms: float = 600.0,
           skip_actions: bool = False, skip_cards: bool = False, log: Callable[[str], None] = print) -> Path:
     from src.review.clips import find_ffmpeg
 
@@ -322,7 +328,8 @@ def build(run: str, *, name: str | None = None, calib: str | None = "auto", sync
         log(f"注意：{calib_dir} 里没有 cameras.json / cam_*.json，角度会是空的")
     ff = find_ffmpeg(ffmpeg)
     if not skip_cards:
-        result.update(build_cards_dir(ddir, out, run_meta, thr=card_thr, min_card_s=min_card_s, log=log))
+        result.update(build_cards_dir(ddir, out, run_meta, thr=card_thr, min_card_s=min_card_s,
+                                      link_thr=link_thr, log=log))
     if not skip_actions:
         result.update(build_actions(ddir, out, info, run_meta, calib_dir=calib_dir, offsets=offsets,
                                     checkpoints=checkpoints, per_type=per_type, pad_s=pad_s, ffmpeg=ff,
@@ -333,7 +340,8 @@ def build(run: str, *, name: str | None = None, calib: str | None = "auto", sync
         "lesson": info, "diag": run, "builtAt": time.strftime("%Y-%m-%d %H:%M:%S"), **keys, "retired": moved,
         "seconds": round(time.time() - t0, 1), "calibDir": str(calib_dir) if calib_dir else None,
         "syncJson": sync_json, "ffmpeg": ff, "params": {"perType": per_type, "padS": pad_s, "cardThr": card_thr,
-                                                         "minCardS": min_card_s, "roundMs": round_ms},
+                                                         "minCardS": min_card_s, "linkThr": link_thr,
+                                                         "roundMs": round_ms},
         "result": result}, ensure_ascii=False, indent=1), encoding="utf-8")
     write_page(out, info, keys)
     log(f"完成 → {out / 'index.html'}（{time.time() - t0:.0f}s）")

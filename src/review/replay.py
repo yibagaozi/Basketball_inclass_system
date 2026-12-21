@@ -185,6 +185,43 @@ def actor_track(boxes: list[tuple[float, list]], student_id: str | None, t0_ms: 
     return out
 
 
+def track_boxes(boxes: list[tuple[float, list]], track_id: int, t0_ms: float, t1_ms: float,
+                times: list[float] | None = None) -> list[dict[str, Any]]:
+    """One cam_03 track's boxes in [t0, t1], whatever student id it carries at each moment."""
+    times = times if times is not None else [t for t, _ in boxes]
+    out = []
+    for i in range(bisect_left(times, t0_ms), len(boxes)):
+        t, persons = boxes[i]
+        if t > t1_ms:
+            break
+        hit = next((p for p in persons if p[1] == track_id), None)
+        if hit is not None and hit[2]:
+            out.append({"t": t, "track": track_id, "bbox": hit[2]})
+    return out
+
+
+def main_track(boxes: list[tuple[float, list]], student_id: str | None, t0_ms: float, t1_ms: float,
+               times: list[float] | None = None, at_ms: float | None = None) -> tuple[int | None, dict[int, int]]:
+    """The person (cam_03 track) the action is about, and how many frames each track carried the id.
+
+    Live groups poses by student id, so when the id hops between people during the action, its skeleton
+    sequence mixes them. For showing one person: the track that carried the id longest in the action
+    window; on a tie the one carrying it nearest ``at_ms`` (the release)."""
+    seen = actor_track(boxes, student_id, t0_ms, t1_ms, times)
+    counts: dict[int, int] = {}
+    for b in seen:
+        if b["track"] is not None:
+            counts[b["track"]] = counts.get(b["track"], 0) + 1
+    if not counts:
+        return None, counts
+    best = max(counts.values())
+    tied = [k for k, v in counts.items() if v == best]
+    if len(tied) > 1 and at_ms is not None:
+        near = min((b for b in seen if b["track"] in tied), key=lambda b: abs(b["t"] - at_ms))
+        return near["track"], counts
+    return tied[0], counts
+
+
 def write_events(path: Path, events: list[dict[str, Any]]) -> None:
     with Path(path).open("w", encoding="utf-8") as f:
         for e in events:

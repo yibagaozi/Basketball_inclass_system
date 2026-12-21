@@ -1,7 +1,10 @@
 """Person cards for one class: track pieces grouped by appearance (clothing).
 
-Pieces (≤ 3 s of one track, see store.PieceCollector) are merged greedily, most
-similar pairs first, under two rules:
+Pieces (≤ 3 s of one track, see store.PieceCollector) are first chained along their
+track: consecutive pieces of one track that still look alike (cosine ≥ ``link_thr``)
+are one person seen from another side, so they start in one group (a tracker id swap
+shows up as an appearance jump and is not chained). Groups are then merged greedily,
+most similar pairs first, under two rules:
 
 - average linkage: two groups merge only if the mean cosine similarity over all
   their piece pairs is ≥ ``thr`` (strict by default: a card should hold one person);
@@ -50,9 +53,29 @@ def union_seconds(intervals: list[tuple[float, float]]) -> float:
     return total
 
 
+def track_links(feats: np.ndarray, cams: list[str], tracks: list[Any], spans: list[tuple[float, float]], *,
+                link_thr: float, max_gap_s: float = 2.0) -> list[tuple[int, int]]:
+    """Pairs of consecutive pieces of one track (same camera, gap ≤ max_gap_s) with cosine ≥ link_thr."""
+    F = np.asarray(feats, np.float32)
+    F = F / (np.linalg.norm(F, axis=1, keepdims=True) + 1e-8)
+    by_track: dict[tuple[str, Any], list[int]] = {}
+    for i, (c, t) in enumerate(zip(cams, tracks)):
+        if t is not None and t >= 0:
+            by_track.setdefault((c, t), []).append(i)
+    out = []
+    for idx in by_track.values():
+        idx.sort(key=lambda i: spans[i][0])
+        for a, b in zip(idx, idx[1:]):
+            if spans[b][0] - spans[a][1] <= max_gap_s and float(F[a] @ F[b]) >= link_thr:
+                out.append((a, b))
+    return out
+
+
 def cluster_pieces(feats: np.ndarray, cams: list[str], spans: list[tuple[float, float]], *,
-                   thr: float = 0.7, k: int = 30, overlap_tol: float = 0.2) -> list[list[int]]:
-    """Greedy average-linkage clustering with same-camera cannot-link. Returns member lists."""
+                   thr: float = 0.7, k: int = 30, overlap_tol: float = 0.2,
+                   links: list[tuple[int, int]] | None = None) -> list[list[int]]:
+    """Greedy average-linkage clustering with same-camera cannot-link; ``links`` (same person, e.g.
+    consecutive pieces of a track) are joined first. Returns member lists."""
     n = len(feats)
     if n == 0:
         return []
@@ -84,22 +107,29 @@ def cluster_pieces(feats: np.ndarray, cams: list[str], spans: list[tuple[float, 
             x = parent[x]
         return x
 
-    for _neg, i, j in edges:
-        a, b = find(i), find(j)
-        if a == b:
-            continue
-        na, nb = len(members[a]), len(members[b])
-        if float(sums[a] @ sums[b]) / (na * nb) < thr:
-            continue
-        if any(_overlaps(ivs[a][c], ivs[b][c], overlap_tol) for c in ivs[a] if c in ivs[b]):
-            continue
-        if na < nb:
+    def join(a: int, b: int) -> None:
+        if len(members[a]) < len(members[b]):
             a, b = b, a
         parent[b] = a
         members[a].extend(members.pop(b))
         sums[a] = sums[a] + sums.pop(b)
         for c, lst in ivs.pop(b).items():
             ivs[a][c] = list(heapq.merge(ivs[a].get(c, []), lst))
+
+    def clash(a: int, b: int) -> bool:
+        return any(_overlaps(ivs[a][c], ivs[b][c], overlap_tol) for c in ivs[a] if c in ivs[b])
+
+    for i, j in links or []:
+        a, b = find(i), find(j)
+        if a != b and not clash(a, b):
+            join(a, b)
+    for _neg, i, j in edges:
+        a, b = find(i), find(j)
+        if a == b:
+            continue
+        if float(sums[a] @ sums[b]) / (len(members[a]) * len(members[b])) < thr or clash(a, b):
+            continue
+        join(a, b)
     return [sorted(m) for m in members.values()]
 
 
@@ -153,7 +183,8 @@ def _pick_images(pieces: list[dict[str, Any]], idx: list[int], n_thumbs: int = 3
 
 
 def build_cards(pieces: list[dict[str, Any]], *, frame_s: float, thr: float = 0.7, min_card_s: float = 15.0,
-                min_box_h: float = 70.0, min_frames: int = 3, split_depth: int = 3) -> dict[str, Any]:
+                min_box_h: float = 70.0, min_frames: int = 3, split_depth: int = 3,
+                link_thr: float | None = 0.5) -> dict[str, Any]:
     """Cards from pieces. ``frame_s`` = seconds per processed frame (stride / fps).
 
     Returns {cards: [top-level ids, similar ones adjacent], nodes: {id: node},
@@ -162,8 +193,11 @@ def build_cards(pieces: list[dict[str, Any]], *, frame_s: float, thr: float = 0.
     use = [i for i, p in enumerate(pieces)
            if p["feat"] is not None and p["n"] >= min_frames and (p["bbox"][3] - p["bbox"][1]) >= min_box_h]
     spans = [(pieces[i]["t0"], pieces[i]["t1"] + frame_s) for i in use]
-    groups = cluster_pieces(np.stack([pieces[i]["feat"] for i in use]) if use else np.zeros((0, 1)),
-                            [pieces[i]["cam"] for i in use], spans, thr=thr)
+    feats = np.stack([pieces[i]["feat"] for i in use]) if use else np.zeros((0, 1))
+    cams = [pieces[i]["cam"] for i in use]
+    links = (track_links(feats, cams, [pieces[i]["track_id"] for i in use], spans, link_thr=link_thr)
+             if link_thr is not None and use else [])
+    groups = cluster_pieces(feats, cams, spans, thr=thr, links=links)
     groups = [[use[j] for j in g] for g in groups]
     F = {i: pieces[i]["feat"] for i in use}
     piece_s = [p["t1"] - p["t0"] + frame_s for p in pieces]  # person-camera seconds
@@ -224,4 +258,5 @@ def build_cards(pieces: list[dict[str, Any]], *, frame_s: float, thr: float = 0.
     return {"cards": top, "nodes": nodes, "stats": {
         "pieces": len(pieces), "usedPieces": len(use), "groups": len(groups), "cards": len(top),
         "personCamS": round(total_s, 1), "cardPersonCamS": round(shown_s, 1), "thr": thr, "minCardS": min_card_s,
+        "linkThr": link_thr, "links": len(links),
     }}

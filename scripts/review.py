@@ -28,11 +28,13 @@ def cmd_build(args: argparse.Namespace) -> None:
 
     if args.roster:
         cmd_roster(argparse.Namespace(file=args.roster))
+    link_thr = None if str(args.link_thr).lower() in ("off", "none") else float(args.link_thr)
     for run in args.diag:
         print(f"[review] {run}", flush=True)
         build(run, name=args.name if len(args.diag) == 1 else None, calib=args.calib_dir, sync_json=args.sync_json,
               checkpoints=args.checkpoints, per_type=args.per_type, pad_s=args.pad, card_thr=args.card_thr,
-              min_card_s=args.min_card_s, ffmpeg=args.ffmpeg, force=args.force, round_ms=args.round_ms,
+              min_card_s=args.min_card_s, link_thr=link_thr, ffmpeg=args.ffmpeg, force=args.force,
+              round_ms=args.round_ms,
               skip_actions=args.no_actions, skip_cards=args.no_cards,
               log=lambda m, r=run: print(f"[review] {r[-8:]} {m}", flush=True))
     print(f"[review] 全部课程 → {review_root() / 'index.html'}", flush=True)
@@ -91,6 +93,8 @@ def main() -> None:
     b.add_argument("--per-type", type=int, default=40, help="每类动作最多抽几个（默认 40）")
     b.add_argument("--pad", type=float, default=1.5, help="片段前后各多留几秒（默认 1.5）")
     b.add_argument("--card-thr", type=float, default=0.7, help="人物卡片合并阈值，越高越严（默认 0.7）")
+    b.add_argument("--link-thr", default="0.5",
+                   help="同一条轨迹相邻小段相似度不低于这个值就算同一人、先并在一起（默认 0.5；off = 不按轨迹合并）")
     b.add_argument("--min-card-s", type=float, default=15.0, help="出场少于这么多秒的卡片不显示（默认 15）")
     b.add_argument("--round-ms", type=float, default=600.0, help="复现时每隔多少毫秒跑一轮动作检测（默认 600）")
     b.add_argument("--ffmpeg", default=None, help="ffmpeg 可执行文件（默认在 PATH 里找）")
