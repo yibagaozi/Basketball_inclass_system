@@ -204,6 +204,7 @@ def cmd_run(args: argparse.Namespace) -> None:
         hub=hub,
         calib_dir=calib_dir,
         gallery_session=args.gallery_session or sid,
+        action_types=args.action_types,
     )
     engine.start()
     print("直播推理已启动（Ctrl+C 停止；不生成 dashboard）。", flush=True)
@@ -273,6 +274,9 @@ def main() -> None:
     s.add_argument("--host", default=None, help="默认 127.0.0.1")
     s.add_argument("--port", type=int, default=None, help="默认 8765")
     s.add_argument("--gallery-session", default=None, help="复用已有 enrollment session id")
+    s.add_argument("--action-types", default=None,
+                   help="本节课练的动作，逗号分隔（free_throw,jump_shot,layup,triple_threat,pass；"
+                        "shot = free_throw+jump_shot；all = 不限）。其他类型不上报。默认读 live.yaml actions.allowed_types")
     s.set_defaults(func=cmd_run)
 
     s = sub.add_parser("setup", help="sync + calibrate + enroll")

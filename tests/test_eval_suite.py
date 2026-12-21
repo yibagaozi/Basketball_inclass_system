@@ -448,3 +448,15 @@ def test_pipeline_reports_failed_class_and_skips_analysis(tmp_path, monkeypatch)
         m.cmd_run(args)
     assert not (data / "outputs" / "eval_suite" / "t5" / "summary.json").exists()
     assert json.loads((data / "outputs" / "eval_suite" / "t5" / "suite.json").read_text(encoding="utf-8"))["sessions"]
+
+
+def test_action_types_per_class():
+    m = _load()
+    s = {"id": "909104f8-9082-42d7", "short": "909104f8"}
+    other = {"id": "52c66983-aaaa", "short": "52c66983"}
+    ns = argparse.Namespace(action_types=["shot", "909104f8=free_throw"])
+    assert m.action_types_for(s, ns) == "free_throw" and m.action_types_for(other, ns) == "shot"
+    assert m.action_types_for(s, argparse.Namespace(action_types=None)) is None
+    assert m.action_types_for(other, argparse.Namespace(action_types=["909104f8=layup"])) is None
+    with pytest.raises(SystemExit):
+        m.cmd_run(argparse.Namespace(action_types=["909104f8=freethrow"]))

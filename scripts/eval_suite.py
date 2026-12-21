@@ -313,19 +313,35 @@ def run_cpu_steps(s: dict, args: argparse.Namespace, redo: bool = False) -> None
         _run([sys.executable, str(ROOT / "scripts" / "label_tracks.py"), "prepare", "--run", run,
               "--gallery", args.gallery, *_cams(s), "--start", str(s["start"]), "--force"])
     if _in_review(s, args):
-        built = DATA / "outputs" / "review" / f"{s['date']}_{s['short']}" / "build.json"
-        meta = _diag_dir(run) / "run.json"
-        if redo or not built.is_file() or (meta.is_file() and built.stat().st_mtime < meta.stat().st_mtime):
-            _say(f"[suite] {s['short']} 复核页面")
-            cmd = [sys.executable, str(ROOT / "scripts" / "review.py"), "build", "--diag", run,
-                   "--calib-dir", str(getattr(args, "calib_dir", None) or "auto"),
-                   "--per-type", str(getattr(args, "per_type", 40))]
-            for opt in ("checkpoints", "ffmpeg", "sync_json"):
-                if getattr(args, opt, None):
-                    cmd += [f"--{opt.replace('_', '-')}", str(getattr(args, opt))]
-            if redo:
-                cmd.append("--force")
-            _run(cmd)
+        # always: review.py build is incremental (the replay is redone only when its inputs,
+        # the action types or the detection code changed; clips are reused)
+        _say(f"[suite] {s['short']} 复核页面")
+        cmd = [sys.executable, str(ROOT / "scripts" / "review.py"), "build", "--diag", run,
+               "--calib-dir", str(getattr(args, "calib_dir", None) or "auto"),
+               "--per-type", str(getattr(args, "per_type", 40))]
+        for opt in ("checkpoints", "ffmpeg", "sync_json"):
+            if getattr(args, opt, None):
+                cmd += [f"--{opt.replace('_', '-')}", str(getattr(args, opt))]
+        types = action_types_for(s, args)
+        if types:
+            cmd += ["--action-types", types]
+        if redo:
+            cmd.append("--force")
+        _run(cmd)
+
+
+def action_types_for(s: dict, args: argparse.Namespace) -> str | None:
+    """--action-types: "shot" for every class, "909104f8=free_throw" for one (wins)."""
+    out = None
+    for item in getattr(args, "action_types", None) or []:
+        key, sep, val = item.partition("=")
+        if not sep:
+            out = out or item
+    for item in getattr(args, "action_types", None) or []:
+        key, sep, val = item.partition("=")
+        if sep and s["id"].startswith(key.strip()):
+            out = val.strip()
+    return out
 
 
 # ---------------------------------------------------------------- per-session analysis
@@ -1359,6 +1375,13 @@ def run_pipeline(sessions: list[dict], args: argparse.Namespace, on_done: Callab
 
 
 def cmd_run(args: argparse.Namespace) -> None:
+    for item in getattr(args, "action_types", None) or []:  # a typo fails now, not after hours of diagnosis
+        from src.action.registry import parse_action_types
+
+        try:
+            parse_action_types(item.partition("=")[2] if "=" in item else item)
+        except ValueError as exc:
+            sys.exit(f"--action-types {item}：{exc}")
     suite = _suite_dir(args.name)
     suite.mkdir(parents=True, exist_ok=True)
     root = Path(args.root)
@@ -1435,6 +1458,8 @@ def main() -> None:
     r.add_argument("--sync-json", default=None, help="复核时的机位时间偏移（默认 0）")
     r.add_argument("--checkpoints", default=None, help="提示语词表 checkpoints.yaml 或边缘端 jar")
     r.add_argument("--per-type", type=int, default=40, help="复核页面每类动作最多几个（默认 40）")
+    r.add_argument("--action-types", nargs="*", default=None,
+                   help="复核时按每堂课练的动作复现，如 909104f8=free_throw 52c66983=shot（不带课程 = 全部课）")
     r.add_argument("--ffmpeg", default=None, help="截片段用的 ffmpeg（默认在 PATH 里找）")
     r.set_defaults(func=cmd_run)
     p = sub.add_parser("report", help="只重新分析并生成报告")

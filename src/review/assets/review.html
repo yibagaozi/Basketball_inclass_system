@@ -409,7 +409,7 @@ function renderRate(){
   $('#play').innerHTML = (paused ? '▶ 播放' : '❚❚ 暂停')+'<kbd>空格</kbd>'; $('#slow').classList.toggle('on',slow);
   const t = r.type;
   $('#q1').innerHTML = `<h3>动作类型：${esc(TYPES[a.type]||a.type)}</h3>
-    <div class="row"><button data-t="ok" class="${t==='ok'?'on':''}">对<kbd>Y</kbd></button><button data-t="none" class="bad ${t==='none'?'on':''}">不是动作<kbd>N</kbd></button></div>
+    <div class="row"><button data-t="ok" class="${t==='ok'?'on':''}">对<kbd>Y</kbd></button><button data-t="none" class="bad ${t==='none'?'on':''}">不是动作<kbd>N</kbd></button><button data-t="staff" class="bad ${t==='staff'?'on':''}">不是学生（教师等）<kbd>T</kbd></button></div>
     <div class="row"><span class="lab">实际是</span>${TK.map((k,i)=>k===a.type?'':`<button data-t="${k}" class="bad ${t===k?'on':''}">${esc(TYPES[k])}<kbd>${i+1}</kbd></button>`).join('')}</div>`;
   const q2 = $('#q2');
   q2.hidden = t!=='ok' || !a.rules;
@@ -496,6 +496,7 @@ document.addEventListener('keydown',e=>{
   } else {
     if(k==='y'||k==='Y') setType('ok');
     else if(k==='n'||k==='N') setType('none');
+    else if(k==='t'||k==='T') setType('staff');
     else if(/^[1-7]$/.test(k)&&TK[+k-1]) setType(TK[+k-1]);
     else if(k==='ArrowRight') go(1);
     else if(k==='ArrowLeft') go(-1);

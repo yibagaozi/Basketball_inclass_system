@@ -10,7 +10,12 @@ import numpy as np
 from src.action.detect import _shooting_release_candidates, classify_release_action
 from src.action.multicam_release import _phases_for_action
 from src.action.pose_only import WindowMemo, detect_pose_only_segments
-from src.action.registry import is_shooting_action
+from src.action.registry import (
+    POSE_ONLY_ACTION_TYPES,
+    SHOOTING_ACTION_TYPES,
+    fit_action_type,
+    is_shooting_action,
+)
 from src.streaming.fast_path import (
     RingFrame,
     TimestampRingBuffer,
@@ -127,14 +132,71 @@ def _usable_raw(k: Any) -> Any:
     return _kpts133(k)
 
 
+# A student id's frames are one person only while the id stays on that person. When the
+# id moves to someone else (identity flicker between look-alikes, or the tracker swapping
+# two people), the per-student sequence would glue two skeletons together: the jump reads
+# as metres of travel in a fraction of a second and turns walking into layups and drives.
+# Such a frame starts a new segment, and detectors never see across it.
+HOP_MIN_DX = 0.5        # box-centre shift, in box heights, that a person cannot make in one frame
+HOP_SPEED = 7.5         # box heights per second (≈13 m/s): larger gaps allow proportionally more
+HOP_OVERLAP_IOU = 0.3   # the previous holder's box overlapping the new one = the same person re-tracked
+
+
+def _box(p: dict[str, Any]) -> list[float] | None:
+    b = p.get("bbox")
+    if b is None or len(b) < 4:
+        return None
+    try:
+        b = [float(v) for v in b[:4]]
+    except (TypeError, ValueError):
+        return None
+    return b if b[3] - b[1] > 1.0 else None
+
+
+def _iou(a: list[float], b: list[float]) -> float:
+    ix = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
+    iy = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+    inter = ix * iy
+    union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
+    return inter / union if union > 0 else 0.0
+
+
+def _is_hop(prev: tuple[float, Any, list[float] | None], ts: float, tid: Any, box: list[float] | None,
+            persons: list[dict[str, Any]]) -> bool:
+    """True when this frame's person is not the one the id was on in the previous frame."""
+    pts, ptid, pbox = prev
+    if ptid is not None and tid is not None and tid != ptid:
+        for q in persons:  # the previous holder is still in view → the id was handed over
+            if q.get("track_id") == ptid:
+                qbox = _box(q)
+                if qbox is None or box is None or _iou(qbox, box) < HOP_OVERLAP_IOU:
+                    return True
+                break
+    if pbox is not None and box is not None:
+        dx = abs((box[0] + box[2]) - (pbox[0] + pbox[2])) / 2.0 / (pbox[3] - pbox[1])
+        dt = max(0.0, ts - pts) / 1000.0
+        if dx > max(HOP_MIN_DX, HOP_SPEED * dt):
+            return True
+    return False
+
+
 def _student_frames(
     ring: TimestampRingBuffer | list[RingFrame],
     student_ids: list[str],
+    breaks: dict[str, list[int]] | None = None,
 ) -> dict[str, tuple[list[tuple[int, Any]], list[tuple[int, float]], dict[str, Any]]]:
+    """One pass over the ring → per student (frames, (frame, ms), identity).
+
+    ``breaks`` (optional, filled in): per student, the indices into its frames where the
+    id is on a different person than in the previous frame (needs ``track_id`` or
+    ``bbox`` on the persons; without either nothing is ever split).
+    """
     out: dict[str, tuple[list, list, dict]] = {sid: ([], [], {}) for sid in student_ids if sid}
+    last: dict[str, tuple[float, Any, list[float] | None]] = {}
     for i, item in enumerate(ring_items(ring)):
         seen: set[str] = set()
-        for p in item.payload.get("persons") or []:
+        persons = item.payload.get("persons") or []
+        for p in persons:
             sid = p.get("student_id")
             if sid not in out or sid in seen:
                 continue
@@ -143,11 +205,23 @@ def _student_frames(
             if raw is None:
                 continue
             fid = int(item.frame_idx if item.frame_idx else i)
+            ts = float(item.timestamp_ms)
             seq, meta, _ = out[sid]
+            if breaks is not None:
+                tid, box = p.get("track_id"), _box(p)
+                if seq and sid in last and _is_hop(last[sid], ts, tid, box, persons):
+                    breaks.setdefault(sid, []).append(len(seq))
+                last[sid] = (ts, tid, box)
             seq.append((fid, raw))
-            meta.append((fid, float(item.timestamp_ms)))
+            meta.append((fid, ts))
             out[sid] = (seq, meta, _ident(p))
     return out
+
+
+def _segments(n: int, start: int, cuts: list[int] | None) -> list[tuple[int, int]]:
+    """[start, n) split at ``cuts`` (indices into the full sequence)."""
+    bounds = [start] + [c for c in (cuts or []) if start < c < n] + [n]
+    return [(a, b) for a, b in zip(bounds, bounds[1:]) if b > a]
 
 
 def _materialize(seq: list[tuple[int, Any]]) -> list[tuple[int, np.ndarray]]:
@@ -326,20 +400,33 @@ class ActionDetectCache:
     def retain(self, sids: list[Any]) -> None:
         keep = set(sids)
         for d in (self._memo, self._windows, self._anchor):
-            for sid in list(d):
+            for key in list(d):
+                sid = key[0] if isinstance(key, tuple) else key
                 if sid not in keep:
-                    del d[sid]
+                    del d[key]
+
+    def drop_segments_except(self, used: set) -> None:
+        """Forget per-segment entries ((sid, first frame) keys) not used in this round."""
+        for d in (self._memo, self._windows):
+            for key in list(d):
+                if isinstance(key, tuple) and key not in used:
+                    del d[key]
 
 
 def _run_detectors(
     seq: list[tuple[int, np.ndarray]], ball_map: dict, memo: WindowMemo | None = None,
+    *, release: bool = True, pose: bool = True,
 ) -> tuple[list, list]:
+    peaks: list = []
+    pose_clips: list = []
     try:
-        peaks = _shooting_release_candidates(seq, min_peak_distance=40, ball_by_frame=ball_map)
+        if release:
+            peaks = _shooting_release_candidates(seq, min_peak_distance=40, ball_by_frame=ball_map)
     except Exception:
         peaks = []
     try:
-        pose_clips = detect_pose_only_segments(seq, ball_by_frame=ball_map, window_memo=memo)
+        if pose:
+            pose_clips = detect_pose_only_segments(seq, ball_by_frame=ball_map, window_memo=memo)
     except Exception:
         pose_clips = []
     if memo is not None:
@@ -393,6 +480,9 @@ def detect_live_actions(
     min_items: int = 150,
     pre_ms: float | None = None,
     post_ms: float | None = None,
+    allowed_types: frozenset[str] | None = None,
+    split_hops: bool = True,
+    stats: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """cam_03 pose + cam_04 ball → action candidates (not yet WS-emitted).
 
@@ -409,91 +499,149 @@ def detect_live_actions(
     ``pre_ms`` / ``post_ms`` (opt-in): release-based action spans release-pre_ms ..
     release+post_ms in time instead of 40 / 25 samples, whose duration depends on
     how many frames inference managed to process.
+
+    ``allowed_types``: the types this class practises (``parse_action_types``); None =
+    all. Detectors whose types are all outside it do not run; a release classified
+    outside it is reported as its free_throw / jump_shot twin or dropped
+    (``fit_action_type``).
+
+    ``split_hops``: a student's frames are cut where the id lands on a different person
+    (``_is_hop``) and each piece is searched on its own, so one action never mixes two
+    people's skeletons. ``stats`` (optional): ``stats["hops"]`` collects (student, first
+    frame after the cut) for every cut made.
     """
     pose_ring = ring_items(pose_ring)
     ball_ring = ring_items(ball_ring)
     ids = student_ids or list_student_ids(pose_ring)
     if not ids:
         ids = [None]  # type: ignore[list-item]
-    named = _student_frames(pose_ring, [sid for sid in ids if sid])  # keypoints converted after the window cut
+    breaks: dict[str, list[int]] | None = {} if split_hops else None
+    named = _student_frames(pose_ring, [sid for sid in ids if sid], breaks)  # keypoints converted after the window cut
     if cache is not None:
         cache.retain(ids)
+    run_release = allowed_types is None or bool(allowed_types & SHOOTING_ACTION_TYPES)
+    run_pose = allowed_types is None or bool(allowed_types & POSE_ONLY_ACTION_TYPES)
     hoop_xy = latest_hoop_xy(ball_ring)
     out: list[dict[str, Any]] = []
+    used_keys: set = set()
     for sid in ids:
         seq, meta, ident = named[sid] if sid else sequences_from_pose_ring(pose_ring, sid)
+        a = 0
         if window_ms and seq:
             a = _tail_start(meta, float(window_ms), min_items,
                             cache._anchor.get(sid) if cache is not None else None)
-            seq, meta = seq[a:], meta[a:]
-            if cache is not None and seq:
-                cache._anchor[sid] = seq[0][0]
-        if sid:
-            seq = _materialize(seq)
-        if len(seq) < min_seq:
-            continue
-        fmap = _frame_ms_map(meta)
-        ball_map = ball_by_pose_frame(ball_ring, meta)
-        if cache is not None:
-            memo = cache.windows(sid)
-            peaks, pose_clips = cache.lookup(sid, meta, ball_map, lambda: _run_detectors(seq, ball_map, memo))
+            if cache is not None and a < len(seq):
+                cache._anchor[sid] = seq[a][0]
+        cuts = (breaks or {}).get(sid) if sid else None
+        pieces = _segments(len(seq), a, cuts)
+        if stats is not None and len(pieces) > 1:
+            stats.setdefault("hops", set()).update((sid, seq[s0][0]) for s0, _ in pieces[1:])
+        if sid and pieces:
+            seq_all, meta_all = _materialize(seq[a:]), meta[a:]
         else:
-            peaks, pose_clips = _run_detectors(seq, ball_map)
-        frames = [f for f, _ in seq]
-        used_spans: list[tuple[int, int]] = []
-        for peak_idx, conf, shooting_hand, hand_meta in peaks:
-            release = frames[peak_idx]
-            try:
-                atype, cls_meta = classify_release_action(seq, release, hoop_xy=hoop_xy)
-            except Exception:
-                atype, cls_meta = "free_throw", {}
-            if not is_shooting_action(atype):
-                atype = "free_throw"
-            if pre_ms is not None and post_ms is not None:
-                t_rel = meta[peak_idx][1]
-                i0 = peak_idx
-                while i0 > 0 and meta[i0 - 1][1] >= t_rel - pre_ms:
-                    i0 -= 1
-                i1 = peak_idx
-                while i1 < len(frames) - 1 and meta[i1 + 1][1] <= t_rel + post_ms:
-                    i1 += 1
-                start, end = frames[i0], frames[i1]
-            else:
-                start = frames[max(0, peak_idx - 40)]
-                end = frames[min(len(frames) - 1, peak_idx + 25)]
-            phases = _phases_for_action(atype, start, release, end)
-            clip = ActionClip(
-                action_type=atype,
-                start_frame=start,
-                end_frame=end,
-                phases=phases,
-                confidence=float(conf),
-                student_id=sid,
-                metadata={
-                    "shooting_hand": shooting_hand,
-                    "shooting_hand_meta": hand_meta,
-                    "action_classify": cls_meta,
-                    "detector": "live_release",
-                },
-            )
-            made = infer_made(ball_ring, _ms(release, fmap))
-            out.append(_clip_to_candidate(clip, fmap, ident if ident.get("student_id") else {
-                **ident, "student_id": sid,
-            }, made))
-            used_spans.append((start, end))
-
-        for clip in pose_clips:
-            overlap = False
-            for a, b in used_spans:
-                inter = min(clip.end_frame, b) - max(clip.start_frame, a)
-                if inter > 8:
-                    overlap = True
-                    break
-            if overlap:
+            seq_all, meta_all = seq[a:], meta[a:]
+        who = ident if ident.get("student_id") else {**ident, "student_id": sid}
+        for s0, s1 in pieces:
+            pseq, pmeta = seq_all[s0 - a:s1 - a], meta_all[s0 - a:s1 - a]
+            if len(pseq) < min_seq:
                 continue
-            out.append(_clip_to_candidate(clip, fmap, ident if ident.get("student_id") else {
-                **ident, "student_id": sid,
-            }, None))
+            # one piece (the usual case) keeps the per-student cache entry it always had
+            key = sid if len(pieces) == 1 else (sid, pseq[0][0])
+            used_keys.add(key)
+            out += _detect_piece(pseq, pmeta, who, sid, key, ball_ring, hoop_xy, cache,
+                                 pre_ms=pre_ms, post_ms=post_ms, allowed_types=allowed_types,
+                                 run_release=run_release, run_pose=run_pose)
+    if cache is not None:
+        cache.drop_segments_except(used_keys)
+    return out
+
+
+def _detect_piece(
+    seq: list[tuple[int, np.ndarray]],
+    meta: list[tuple[int, float]],
+    who: dict[str, Any],
+    sid: Any,
+    key: Any,
+    ball_ring: list[RingFrame],
+    hoop_xy: tuple[float, float] | None,
+    cache: ActionDetectCache | None,
+    *,
+    pre_ms: float | None,
+    post_ms: float | None,
+    allowed_types: frozenset[str] | None,
+    run_release: bool,
+    run_pose: bool,
+) -> list[dict[str, Any]]:
+    """Both detectors on one person's frames → candidates."""
+    out: list[dict[str, Any]] = []
+    fmap = _frame_ms_map(meta)
+    ball_map = ball_by_pose_frame(ball_ring, meta)
+    if cache is not None:
+        memo = cache.windows(key)
+        peaks, pose_clips = cache.lookup(
+            key, meta, ball_map,
+            lambda: _run_detectors(seq, ball_map, memo, release=run_release, pose=run_pose))
+    else:
+        peaks, pose_clips = _run_detectors(seq, ball_map, release=run_release, pose=run_pose)
+    frames = [f for f, _ in seq]
+    used_spans: list[tuple[int, int]] = []
+    for peak_idx, conf, shooting_hand, hand_meta in peaks:
+        release = frames[peak_idx]
+        try:
+            atype, cls_meta = classify_release_action(seq, release, hoop_xy=hoop_xy)
+        except Exception:
+            atype, cls_meta = "free_throw", {}
+        if not is_shooting_action(atype):
+            atype = "free_throw"
+        if pre_ms is not None and post_ms is not None:
+            t_rel = meta[peak_idx][1]
+            i0 = peak_idx
+            while i0 > 0 and meta[i0 - 1][1] >= t_rel - pre_ms:
+                i0 -= 1
+            i1 = peak_idx
+            while i1 < len(frames) - 1 and meta[i1 + 1][1] <= t_rel + post_ms:
+                i1 += 1
+            start, end = frames[i0], frames[i1]
+        else:
+            start = frames[max(0, peak_idx - 40)]
+            end = frames[min(len(frames) - 1, peak_idx + 25)]
+        used_spans.append((start, end))  # a dropped release still owns its frames
+        fitted = fit_action_type(atype, allowed_types)
+        if fitted is None:
+            continue
+        if fitted != atype:
+            cls_meta = {**cls_meta, "classified_as": atype}
+            atype = fitted
+        phases = _phases_for_action(atype, start, release, end)
+        clip = ActionClip(
+            action_type=atype,
+            start_frame=start,
+            end_frame=end,
+            phases=phases,
+            confidence=float(conf),
+            student_id=sid,
+            metadata={
+                "shooting_hand": shooting_hand,
+                "shooting_hand_meta": hand_meta,
+                "action_classify": cls_meta,
+                "detector": "live_release",
+            },
+        )
+        made = infer_made(ball_ring, _ms(release, fmap))
+        out.append(_clip_to_candidate(clip, fmap, who, made))
+
+    for clip in pose_clips:
+        if allowed_types is not None and clip.action_type not in allowed_types:
+            continue
+        overlap = False
+        for a, b in used_spans:
+            inter = min(clip.end_frame, b) - max(clip.start_frame, a)
+            if inter > 8:
+                overlap = True
+                break
+        if overlap:
+            continue
+        out.append(_clip_to_candidate(clip, fmap, who, None))
     return out
 
 

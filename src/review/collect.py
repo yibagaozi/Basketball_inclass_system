@@ -77,8 +77,8 @@ def collect(root: Path) -> dict[str, Any]:
             row["rated"] += 1
             t, v = x.get("algoType"), x.get("verdict")
             per_type[t]["judged"] += 1
-            per_type[t]["type_ok" if v == "ok" else ("not_action" if v == "none" else "other_type")] += 1
-            if v not in ("ok", None):
+            per_type[t]["type_ok" if v == "ok" else {"none": "not_action", "staff": "not_student"}.get(v, "other_type")] += 1
+            if v not in ("ok", "staff", None):
                 confusion[t][v] += 1
             if v == "ok" and not x.get("cues") and x.get("needCue"):
                 need[f"{t}:{x['needCue']}"] += 1

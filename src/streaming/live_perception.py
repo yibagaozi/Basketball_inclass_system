@@ -327,6 +327,7 @@ class LivePerception:
             gid = self.global_map.get(sid) if sid else None
             persons.append({
                 "student_id": sid,
+                "track_id": int(t.track_id),  # live_action cuts a student's frames where the id changes person
                 "global_id": gid,
                 "identity_confidence": t.identity_confidence,
                 "identity_source": "face_gallery" if gid else "session_gallery",

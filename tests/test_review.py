@@ -422,18 +422,19 @@ def test_build_page_serve_and_collect(review_data):
             {"actionId": "A0001", "algoType": "free_throw", "verdict": "ok", "needCue": "yes", "cues": []},
             {"actionId": "A0002", "algoType": "free_throw", "verdict": "jump_shot", "needCue": None, "cues": []},
             {"actionId": "A0003", "algoType": "free_throw", "verdict": "ok", "needCue": None,
-             "cues": [{"checkpoint": "ft.load.knee", "text": "t", "ok": 0, "why": ["说法不清"]}]}]}
+             "cues": [{"checkpoint": "ft.load.knee", "text": "t", "ok": 0, "why": ["说法不清"]}]},
+            {"actionId": "A0009", "algoType": "free_throw", "verdict": "staff", "needCue": None, "cues": []}]}
         assert post(f"/api/save/{out.name}/ratings", rat)["ok"]
         with urllib.request.urlopen(f"{base}/api/state/{out.name}") as r:
             st = json.loads(r.read())
-        assert st["bindings"]["state"]["binds"][p1]["no"] == "2024210301" and len(st["ratings"]["ratings"]) == 3
+        assert st["bindings"]["state"]["binds"][p1]["no"] == "2024210301" and len(st["ratings"]["ratings"]) == 4
         parsed = post("/api/roster/parse?name=a.xlsx", _xlsx([["学号", "姓名"], [2024210301, "王浩然"]]), raw=True)
         assert parsed["students"] == [{"no": "2024210301", "name": "王浩然"}]
         post("/api/roster", {"students": parsed["students"] + [{"no": "12", "name": "坏"}], "source": "a.xlsx"})
         assert json.loads((root / "roster.json").read_text(encoding="utf-8"))["students"] == parsed["students"]
         assert "REVIEW_ROSTER" in (root / "roster.js").read_text(encoding="utf-8")
         with urllib.request.urlopen(f"{base}/api/progress") as r:
-            assert json.loads(r.read())[out.name] == {"bound": 2, "rated": 3}
+            assert json.loads(r.read())[out.name] == {"bound": 2, "rated": 4}
         if ff:
             req = urllib.request.Request(f"{base}/{out.name}/clips/A0001.mp4", headers={"Range": "bytes=0-9"})
             with urllib.request.urlopen(req) as r:
@@ -447,13 +448,30 @@ def test_build_page_serve_and_collect(review_data):
     from src.review.collect import collect
 
     s = collect(root)
-    assert s["types"]["free_throw"] == {"judged": 3, "type_ok": 2, "other_type": 1}
+    assert s["types"]["free_throw"] == {"judged": 4, "type_ok": 2, "other_type": 1, "not_student": 1}
     assert s["confusion"] == {"free_throw": {"jump_shot": 1}}
     assert s["checkpoints"]["ft.load.knee"] == {"judged": 1, "ok": 0, "reasons": {"说法不清": 1}}
     assert s["no_cue_answers"] == {"free_throw:yes": 1}
     assert s["identity_in_action"] == {"single": {"judged": 3, "type_ok": 2}}
     truth = (root / "_summary" / "identity_truth.csv").read_text(encoding="utf-8-sig").splitlines()
     assert len(truth) - 1 == len(cards["nodes"][p1]["pieces"]) and "2024210301" in truth[1]
+
+
+def test_build_with_the_class_action_types(review_data):
+    data, B = review_data
+    quiet = lambda m: None
+    out = B.build("s1_909104f8", calib="none", per_type=3, skip_cards=True, log=quiet, action_types="layup")
+    built = json.loads((out / "build.json").read_text(encoding="utf-8"))
+    assert built["params"]["actionTypes"] == "layup" and built["result"]["actionTypes"] == ["layup"]
+    assert built["result"]["events"] == 0  # four planted shots, none of them a layup
+    rep = json.loads((out / "replay.json").read_text(encoding="utf-8"))
+    assert rep["action_types"] == ["layup"] and rep["hops"] == 0
+    # another drill → the cached replay is redone; a jump-shot class reports the same shots as jump shots
+    B.build("s1_909104f8", calib="none", per_type=3, skip_cards=True, log=quiet, action_types="跳投")
+    acts = json.loads((out / "actions.json").read_text(encoding="utf-8"))
+    assert acts["counts"] == {"jump_shot": 4}
+    B.build("s1_909104f8", calib="none", per_type=3, skip_cards=True, log=quiet)
+    assert json.loads((out / "actions.json").read_text(encoding="utf-8"))["counts"] == {"free_throw": 4}
 
 
 def test_review_cli_roster_and_rebuild_keeps_clips(review_data, tmp_path, monkeypatch, capsys):

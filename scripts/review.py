@@ -29,12 +29,19 @@ def cmd_build(args: argparse.Namespace) -> None:
     if args.roster:
         cmd_roster(argparse.Namespace(file=args.roster))
     link_thr = None if str(args.link_thr).lower() in ("off", "none") else float(args.link_thr)
+    if args.action_types:
+        from src.action.registry import parse_action_types
+
+        try:
+            parse_action_types(args.action_types)
+        except ValueError as exc:
+            sys.exit(f"--action-types：{exc}")
     for run in args.diag:
         print(f"[review] {run}", flush=True)
         build(run, name=args.name if len(args.diag) == 1 else None, calib=args.calib_dir, sync_json=args.sync_json,
               checkpoints=args.checkpoints, per_type=args.per_type, pad_s=args.pad, card_thr=args.card_thr,
               min_card_s=args.min_card_s, link_thr=link_thr, ffmpeg=args.ffmpeg, force=args.force,
-              round_ms=args.round_ms,
+              round_ms=args.round_ms, action_types=args.action_types,
               skip_actions=args.no_actions, skip_cards=args.no_cards,
               log=lambda m, r=run: print(f"[review] {r[-8:]} {m}", flush=True))
     print(f"[review] 全部课程 → {review_root() / 'index.html'}", flush=True)
@@ -97,6 +104,8 @@ def main() -> None:
                    help="同一条轨迹相邻小段相似度不低于这个值就算同一人、先并在一起（默认 0.5；off = 不按轨迹合并）")
     b.add_argument("--min-card-s", type=float, default=15.0, help="出场少于这么多秒的卡片不显示（默认 15）")
     b.add_argument("--round-ms", type=float, default=600.0, help="复现时每隔多少毫秒跑一轮动作检测（默认 600）")
+    b.add_argument("--action-types", default=None,
+                   help="按本节课练的动作复现（同直播 run --action-types）：如 free_throw 或 shot；默认读 live.yaml")
     b.add_argument("--ffmpeg", default=None, help="ffmpeg 可执行文件（默认在 PATH 里找）")
     b.add_argument("--roster", default=None, help="顺便导入学生名单（.xlsx / .csv）")
     b.add_argument("--force", action="store_true", help="重新复现动作、重截片段")

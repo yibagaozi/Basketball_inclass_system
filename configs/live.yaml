@@ -30,6 +30,13 @@ capture:
 ring:
   capacity_ms: 60000
 
+actions:
+  # 本节课练的动作（run --action-types 优先）。空 = 不限。例：[free_throw]、[shot]（= 罚篮 + 跳投）、[layup]
+  # 不在列表里的类型不上报；只给罚篮/跳投其中一个时，另一个按它上报（两者只差有没有看到起跳）。
+  allowed_types: []
+  # 学号跳到另一个人身上时切开骨架序列，动作只在同一个人的连续画面里找（false = 旧行为）
+  split_hops: true
+
 finalize:
   # 动作 end_ms 之后再等这么久，收齐尾帧，然后一条 WS
   post_delay_ms: 400

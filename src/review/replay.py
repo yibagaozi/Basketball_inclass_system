@@ -14,6 +14,9 @@ Differences from live, all deliberate:
 - frames are those diag processed (every ``stride``-th frame of every camera), not
   whatever the live GPU kept up with;
 - no ball: a recording without cam_04 gives made = null and no ball gate.
+
+Same settings as live: ``actions.allowed_types`` / ``split_hops`` from live.yaml, or the
+class's ``action_types`` (live: ``run --action-types``).
 """
 
 from __future__ import annotations
@@ -24,6 +27,7 @@ from bisect import bisect_left
 from pathlib import Path
 from typing import Any, Callable
 
+from src.action.registry import parse_action_types
 from src.review.store import read_poses
 from src.streaming.clock import CAMS, normalize_offsets
 from src.streaming.events import build_action_event
@@ -47,7 +51,29 @@ def finalize_settings(cfg: dict[str, Any]) -> dict[str, Any]:
     if fin.get("window_by_ms"):
         out["pre_ms"] = float(fin.get("pose_pre_ms") or 1800.0)
         out["post_ms"] = float(fin.get("pose_post_ms") or 900.0)
+    act = cfg.get("actions") or {}
+    allowed = parse_action_types(act.get("allowed_types"))
+    out["action_types"] = sorted(allowed) if allowed is not None else None
+    out["split_hops"] = bool(act.get("split_hops", True))
     return out
+
+
+DETECT_CODE = ("src/streaming/live_action.py", "src/action/detect.py", "src/action/pose_only.py",
+               "src/action/registry.py", "src/action/shooting_hand.py", "src/action/multicam_release.py",
+               "src/streaming/live_angles.py", "src/streaming/events.py", "src/review/replay.py")
+
+
+def code_key() -> str:
+    """Changes whenever the code the replay runs changes (so a cached replay is redone)."""
+    import hashlib
+
+    root = Path(__file__).resolve().parents[2]
+    h = hashlib.sha1()
+    for rel in DETECT_CODE:
+        p = root / rel
+        h.update(rel.encode())
+        h.update(p.read_bytes() if p.is_file() else b"-")
+    return h.hexdigest()[:12]
 
 
 def replay_actions(
@@ -58,6 +84,7 @@ def replay_actions(
     offsets_ms: dict[str, float] | None = None,
     cfg: dict[str, Any] | None = None,
     round_ms: float = 600.0,
+    action_types: Any = None,
     progress: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Returns {events: [action events], boxes: {cam_03 frame boxes by time}, settings}.
@@ -70,6 +97,11 @@ def replay_actions(
 
         cfg = load_live_config()
     st = finalize_settings(cfg)
+    if action_types is not None:  # this class's drill, as live's --action-types
+        allowed = parse_action_types(action_types)
+        st["action_types"] = sorted(allowed) if allowed is not None else None
+    allowed_types = frozenset(st["action_types"]) if st["action_types"] is not None else None
+    split: dict[str, Any] = {}
     offs = normalize_offsets(offsets_ms or {})
     rings = {c: TimestampRingBuffer(capacity_ms=st["capacity_ms"]) for c in CAMS}
     pose_ring, ball_ring = rings["cam_03"], rings["cam_04"]
@@ -94,6 +126,7 @@ def replay_actions(
             cands = detect_live_actions(
                 pose_items, ball_items, cache=cache, window_ms=st["detect_window_ms"] or None,
                 min_items=st["detect_min_items"], pre_ms=st["pre_ms"], post_ms=st["post_ms"],
+                allowed_types=allowed_types, split_hops=st["split_hops"], stats=split,
             )
         except Exception as exc:  # live logs and carries on
             if progress:
@@ -152,6 +185,7 @@ def replay_actions(
             last_note = time.time()
             progress(f"复现到 {t_ms / 60000.0:.1f} 分钟，已出 {len(events)} 个动作")
     return {"events": events, "boxes": boxes, "settings": {**st, "round_ms": round_ms, "rounds": rounds,
+                                                            "hops": len(split.get("hops") or ()),
                                                             "offsets_ms": offs,
                                                             "calib_dir": str(calib_dir) if calib_dir else None,
                                                             "seconds": round(time.time() - t_wall, 1)}}

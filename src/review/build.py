@@ -97,10 +97,11 @@ def _norm_box(b: list[float], w: int, h: int) -> list[float]:
 def build_actions(ddir: Path, out: Path, info: dict[str, Any], run_meta: dict[str, Any], *,
                   calib_dir: Path | None, offsets: dict[str, float] | None, checkpoints: str | None,
                   per_type: int, pad_s: float, ffmpeg: str | None, force: bool, round_ms: float,
-                  log: Callable[[str], None]) -> dict[str, Any]:
+                  log: Callable[[str], None], action_types: Any = None) -> dict[str, Any]:
     from src.review.clips import cut_clips
     from src.review.cues import evaluate, has_rules, load_checkpoints
-    from src.review.replay import actor_track, main_track, replay_actions, track_boxes, write_events
+    from src.action.registry import parse_action_types
+    from src.review.replay import actor_track, code_key, main_track, replay_actions, track_boxes, write_events
 
     poses = ddir / "poses.jsonl.gz"
     if not poses.is_file():
@@ -111,17 +112,20 @@ def build_actions(ddir: Path, out: Path, info: dict[str, Any], run_meta: dict[st
     rep_path = out / "replay.json"
     st = poses.stat()
     inputs = _key({"poses": str(poses.resolve()), "size": st.st_size, "mtime": int(st.st_mtime),
-                   "calib": str(calib_dir) if calib_dir else None, "offsets": offsets, "roundMs": round_ms})
+                   "calib": str(calib_dir) if calib_dir else None, "offsets": offsets, "roundMs": round_ms,
+                   "actionTypes": sorted(parse_action_types(action_types) or []) if action_types else None,
+                   "code": code_key()})
     cached = json.loads(rep_path.read_text(encoding="utf-8")).get("inputs") if rep_path.is_file() else None
     if force or not all_path.is_file() or not box_path.is_file() or cached != inputs:
         log(f"复现动作识别（标定 {calib_dir or '无 → 无角度、无提示'}）…")
         res = replay_actions(poses, session_id=info["id"], calib_dir=calib_dir, offsets_ms=offsets,
-                             round_ms=round_ms, progress=log)
+                             round_ms=round_ms, action_types=action_types, progress=log)
         write_events(all_path, res["events"])
         box_path.write_text(json.dumps({"boxes": res["boxes"]}, separators=(",", ":")), encoding="utf-8")
         rep_path.write_text(json.dumps({**res["settings"], "inputs": inputs}, ensure_ascii=False, indent=1),
                             encoding="utf-8")
-        log(f"复现完成：{len(res['events'])} 个动作，用时 {res['settings']['seconds']:.0f}s")
+        log(f"复现完成：{len(res['events'])} 个动作，学号换人处切开 {res['settings'].get('hops', 0)} 次，"
+            f"用时 {res['settings']['seconds']:.0f}s")
     events = [json.loads(line) for line in all_path.read_text(encoding="utf-8").splitlines() if line.strip()]
     boxes = [tuple(b) for b in json.loads(box_path.read_text(encoding="utf-8"))["boxes"]]
     times = [b[0] for b in boxes]
@@ -200,7 +204,9 @@ def build_actions(ddir: Path, out: Path, info: dict[str, Any], run_meta: dict[st
            "counts": dict(Counter(e.get("action_type") or "unknown" for e in events)),
            "perType": per_type, "actions": acts}
     (out / "actions.json").write_text(json.dumps(doc, ensure_ascii=False, indent=1), encoding="utf-8")
+    rep = json.loads(rep_path.read_text(encoding="utf-8")) if rep_path.is_file() else {}
     return {"actions": len(acts), "events": len(events), "counts": doc["counts"],
+            "actionTypes": rep.get("action_types"), "hops": rep.get("hops"),
             "withClip": sum(1 for a in acts if a["clip"]), "withCues": sum(1 for a in acts if a["cues"])}
 
 
@@ -304,7 +310,7 @@ def write_root_index(root: Path) -> None:
 def build(run: str, *, name: str | None = None, calib: str | None = "auto", sync_json: str | None = None,
           checkpoints: str | None = None, per_type: int = 40, pad_s: float = 1.5, card_thr: float = 0.7,
           min_card_s: float = 15.0, link_thr: float | None = 0.5, ffmpeg: str | None = None,
-          force: bool = False, round_ms: float = 600.0,
+          force: bool = False, round_ms: float = 600.0, action_types: Any = None,
           skip_actions: bool = False, skip_cards: bool = False, log: Callable[[str], None] = print) -> Path:
     from src.review.clips import find_ffmpeg
 
@@ -333,7 +339,7 @@ def build(run: str, *, name: str | None = None, calib: str | None = "auto", sync
     if not skip_actions:
         result.update(build_actions(ddir, out, info, run_meta, calib_dir=calib_dir, offsets=offsets,
                                     checkpoints=checkpoints, per_type=per_type, pad_s=pad_s, ffmpeg=ff,
-                                    force=force, round_ms=round_ms, log=log))
+                                    force=force, round_ms=round_ms, log=log, action_types=action_types))
     keys = page_keys(out)
     moved = retire_stale(out, keys, log)
     (out / "build.json").write_text(json.dumps({
@@ -341,7 +347,7 @@ def build(run: str, *, name: str | None = None, calib: str | None = "auto", sync
         "seconds": round(time.time() - t0, 1), "calibDir": str(calib_dir) if calib_dir else None,
         "syncJson": sync_json, "ffmpeg": ff, "params": {"perType": per_type, "padS": pad_s, "cardThr": card_thr,
                                                          "minCardS": min_card_s, "linkThr": link_thr,
-                                                         "roundMs": round_ms},
+                                                         "roundMs": round_ms, "actionTypes": action_types},
         "result": result}, ensure_ascii=False, indent=1), encoding="utf-8")
     write_page(out, info, keys)
     log(f"完成 → {out / 'index.html'}（{time.time() - t0:.0f}s）")

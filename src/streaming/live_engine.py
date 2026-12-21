@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from src.acquisition.rtsp import LiveFrame, MultiRtspCapture
+from src.action.registry import parse_action_types
 from src.identity.enrollment import EnrollmentGallery
 from src.streaming.clock import CAMS, capture_now_ms, common_ms, load_sync_doc, normalize_offsets
 from src.streaming.events import build_action_event
@@ -46,6 +47,7 @@ class LiveEngine:
         calib_dir: Path | None = None,
         gallery_session: str | None = None,
         cfg: dict[str, Any] | None = None,
+        action_types: Any = None,
     ):
         self.session_id = session_id
         self._urls = dict(urls)
@@ -63,6 +65,12 @@ class LiveEngine:
         self.detect_window_ms = 15_000.0 if win is None else float(win)
         self.detect_min_items = int(fin.get("detect_min_items") or 150)
         self._detect_cache = ActionDetectCache()
+        # The class's drill (run --action-types, else actions.allowed_types): other types are
+        # not reported; None = all. actions.split_hops: false = old per-student sequences.
+        act_cfg = self.cfg.get("actions") or {}
+        self.allowed_types = parse_action_types(
+            action_types if action_types is not None else act_cfg.get("allowed_types"))
+        self.split_hops = bool(act_cfg.get("split_hops", True))
         self._last_detect_s = 0.0
         # Opt-in (default off = 2.2.0 behaviour):
         # finalize.window_by_ms: release actions span pose_pre_ms / pose_post_ms in time
@@ -325,6 +333,8 @@ class LiveEngine:
                 min_items=self.detect_min_items,
                 pre_ms=self.window_pre_ms,
                 post_ms=self.window_post_ms,
+                allowed_types=self.allowed_types,
+                split_hops=self.split_hops,
             )
         except Exception as exc:
             self._log_error("detect_error", exc)
@@ -434,6 +444,8 @@ class LiveEngine:
             gallery_session=self._gallery_session, gallery_students=self._gallery_size,
             calib_dir=str(self.calib_dir) if self.calib_dir else None,
             detect_window_ms=self.detect_window_ms, post_delay_ms=self.post_delay_ms,
+            action_types=sorted(self.allowed_types) if self.allowed_types is not None else None,
+            split_hops=self.split_hops,
             feature_interval=self.perception._feat_every,
             rtmw_cameras=sorted(self.perception._rtmw_cams) if self.perception._rtmw_cams is not None else None,
             interval_s=self.metrics.interval_s,
