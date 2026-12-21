@@ -440,7 +440,7 @@ def run_perception_on_video(
                     "score": float(det.get("score", 1.0)),
                 })
 
-            tracks = tracker.update(dets)
+            tracks = tracker.update(dets, ts_ms=frame_idx * 1000.0 / fps)
             if force_student_id:
                 owned = any(t.student_id == force_student_id and t.age == 0 for t in tracks)
                 if not owned:

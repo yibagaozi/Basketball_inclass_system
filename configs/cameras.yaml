@@ -165,6 +165,17 @@ identity:
   # 且比最像的学生低 staff_margin 以上；否则按没有教师时的结果认学生。
   staff_max_cost: 0.45
   staff_margin: 0.06
+  # 跟踪关联：gated = 只在预测位置附近找下一帧的框，再整体最优分配（默认）；
+  # legacy = 2.2.0 的做法（逐条轨迹贪心，外观像就能接到很远的人身上），用来对比。
+  track_association: gated
+  track_gate:
+    base: 0.5             # 相邻两帧，离预测位置最多几个身高（10/09 实测正常移动 99% 在 0.3 以内）
+    per_frame: 0.25       # 每漏检一帧，再放宽几个身高
+    max: 1.5              # 最多放宽到几个身高，再远就新开一条轨迹
+    size: 1.5             # 框高最多变几倍
+    app_weight: 0.3       # 外观在代价里的权重（位置为主）
+    relink_min_app: 0.30  # 丢失后重新接上时，外观相似度至少多少
+    occluded: 0.3         # 框被别人盖住超过这个比例：不比外观，也不把这一帧的特征并进轨迹
   # Sticky track ID: resist overwrite during brief gallery confusion (release/occlusion)
   sticky_protect_conf: [high, medium, sticky]
   sticky_overwrite_cost_margin: 0.14

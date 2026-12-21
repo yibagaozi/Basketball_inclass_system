@@ -297,7 +297,7 @@ class LivePerception:
             })
         t_trk = time.perf_counter()
         with _Stage("5_tracker"):
-            tracks = self._tracker(camera_id).update(det_for_track)
+            tracks = self._tracker(camera_id).update(det_for_track, ts_ms=ts_ms)
         if self._feat_every > 1:
             self._update_feat_cache(camera_id, tracks, det_for_track, reuse)
         t_pose = time.perf_counter()

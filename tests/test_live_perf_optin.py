@@ -34,7 +34,7 @@ class _Tracker:
         self.conf = conf
         self.seen = []
 
-    def update(self, dets):
+    def update(self, dets, ts_ms=None):
         self.seen.append(dets)
         ids = self.ids or list(range(1, len(dets) + 1))
         return [SimpleNamespace(track_id=ids[j], bbox=d["bbox"], student_id=f"stu_{ids[j]:02d}",

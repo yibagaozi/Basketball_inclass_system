@@ -8,6 +8,7 @@ from typing import Any
 
 import numpy as np
 
+from src.identity.association import GateParams, assign, covered_share, new_velocity, predict, stage_costs
 from src.identity.embedders import cosine_sim
 from src.identity.enrollment import EnrollmentGallery
 from src.identity.clothing_color import (
@@ -188,6 +189,10 @@ class Track:
     sticky_ttl: int = 0
     # Consecutive "better" conflicting gallery hits required before overwrite
     sticky_switch_streak: int = 0
+    # Box centre velocity, pixels per frame (association predicts where the person is next)
+    vel: tuple[float, float] = (0.0, 0.0)
+    last_ms: float | None = None  # when last seen (updates with timestamps)
+    gap: int = 1  # frames since last seen, set at each update
 
 
 @dataclass
@@ -538,21 +543,37 @@ class FaceBodyTracker:
                 t.student_id = None
                 t.identity_confidence = "low"
 
-    def update(
-        self,
-        detections: list[dict],
-    ) -> list[Track]:
-        """
-        detections: [{bbox, face_emb?, body_emb?, alpha, color_desc?}]
-        """
-        for t in self._tracks:
-            t.age += 1
+    def _take(self, track: Track, det: dict, ema_a: float, features: bool = True) -> None:
+        """Track ``track`` continues with detection ``det``. ``features=False``: someone
+        else's box covers the detection, so its crop is not averaged into the track."""
+        track.vel = new_velocity(track.bbox, det["bbox"], track.vel, track.gap, first=track.hits <= 1)
+        track.bbox = det["bbox"]
+        track.hits += 1
+        track.age = 0
+        if features:
+            if det.get("face_emb") is not None:
+                track.face_emb = _ema_vec(track.face_emb, det["face_emb"], ema_a)
+            if det.get("body_emb") is not None:
+                track.body_emb = _ema_vec(track.body_emb, det["body_emb"], ema_a)
+            if det.get("color_desc") is not None:
+                track.color_desc = _ema_vec(
+                    track.color_desc,
+                    np.asarray(det["color_desc"], dtype=np.float32),
+                    ema_a,
+                )
+        color_e = track.color_desc if track.color_desc is not None else det.get("color_desc")
+        sid, fs, bs, conf, cost = self._match_gallery(
+            track.face_emb, track.body_emb, det.get("alpha", 0.0),
+            color_desc=color_e,
+        )
+        self._apply_identity(
+            track, sid, fs, bs, conf, cost, det.get("alpha", 0.0),
+        )
 
+    def _associate_legacy(self, detections: list[dict], ema_a: float) -> list[int]:
+        """2.2.0 association (``track_association: legacy``): each track in creation order
+        takes its best-scoring detection, 0.45·IoU + 0.55·appearance > 0.22, wherever it is."""
         unmatched_dets = list(range(len(detections)))
-        matched: list[tuple[Track, int]] = []
-        idcfg = _identity_cfg()
-        ema_a = float(idcfg.get("tracklet_ema_alpha", 0.30))
-
         for track in list(self._tracks):
             best_j, best_score = -1, -1.0
             for j in unmatched_dets:
@@ -572,30 +593,73 @@ class FaceBodyTracker:
                 if score > best_score:
                     best_score, best_j = score, j
             if best_j >= 0 and best_score > 0.22:
-                det = detections[best_j]
-                track.bbox = det["bbox"]
-                track.hits += 1
-                track.age = 0
-                if det.get("face_emb") is not None:
-                    track.face_emb = _ema_vec(track.face_emb, det["face_emb"], ema_a)
-                if det.get("body_emb") is not None:
-                    track.body_emb = _ema_vec(track.body_emb, det["body_emb"], ema_a)
-                if det.get("color_desc") is not None:
-                    track.color_desc = _ema_vec(
-                        track.color_desc,
-                        np.asarray(det["color_desc"], dtype=np.float32),
-                        ema_a,
-                    )
-                color_e = track.color_desc if track.color_desc is not None else det.get("color_desc")
-                sid, fs, bs, conf, cost = self._match_gallery(
-                    track.face_emb, track.body_emb, det.get("alpha", 0.0),
-                    color_desc=color_e,
-                )
-                self._apply_identity(
-                    track, sid, fs, bs, conf, cost, det.get("alpha", 0.0),
-                )
-                matched.append((track, best_j))
+                self._take(track, detections[best_j], ema_a)
                 unmatched_dets.remove(best_j)
+        return unmatched_dets
+
+    @staticmethod
+    def _appearance(track: Track, det: dict) -> float | None:
+        """Face/body similarity of a track and a detection (None: nothing to compare)."""
+        fs = bs = None
+        if track.face_emb is not None and det.get("face_emb") is not None:
+            fs = float(cosine_sim(track.face_emb, det["face_emb"]))
+        if track.body_emb is not None and det.get("body_emb") is not None:
+            bs = float(cosine_sim(track.body_emb, det["body_emb"]))
+        if fs is None or bs is None:
+            return bs if fs is None else fs
+        alpha = float(det.get("alpha", 0.0))
+        return alpha * fs + (1 - alpha) * bs
+
+    def _associate_gated(self, detections: list[dict], ema_a: float, p: GateParams) -> list[int]:
+        """Tracks seen last frame first, then lost ones; each a min-cost assignment inside
+        a position gate (``src/identity/association.py``). Returns unmatched detections."""
+        boxes = [d["bbox"] for d in detections]
+        occluded = [c > p.occluded for c in covered_share(boxes)]
+        free = list(range(len(detections)))
+        stages = ([t for t in self._tracks if t.age == 1], [t for t in self._tracks if t.age >= 2])
+        for relink, tracks in enumerate(stages):
+            if not tracks or not free:
+                continue
+            preds = [predict(t.bbox, t.vel, t.gap) for t in tracks]
+            app = lambda i, k: (  # noqa: E731
+                None if occluded[free[k]] else self._appearance(tracks[i], detections[free[k]])
+            )
+            cost = stage_costs(preds, [t.gap for t in tracks], [boxes[j] for j in free], app, p,
+                               relink=bool(relink))
+            taken = set()
+            for i, k in assign(cost):
+                j = free[k]
+                self._take(tracks[i], detections[j], ema_a, features=not occluded[j])
+                taken.add(j)
+            free = [j for j in free if j not in taken]
+        return free
+
+    def update(
+        self,
+        detections: list[dict],
+        ts_ms: float | None = None,
+    ) -> list[Track]:
+        """
+        detections: [{bbox, face_emb?, body_emb?, alpha, color_desc?}]
+        ts_ms: the frame's time; frames skipped between updates then widen the position gate.
+        """
+        idcfg = _identity_cfg()
+        gate = GateParams.from_cfg(idcfg)
+        for t in self._tracks:
+            t.age += 1  # now: updates since each track was last seen
+            t.gap = t.age
+            if ts_ms is not None and t.last_ms is not None:
+                t.gap = max(1, int(round((float(ts_ms) - t.last_ms) / gate.frame_ms)))
+
+        ema_a = float(idcfg.get("tracklet_ema_alpha", 0.30))
+        if str(idcfg.get("track_association", "gated")) == "legacy":
+            unmatched_dets = self._associate_legacy(detections, ema_a)
+        else:
+            unmatched_dets = self._associate_gated(detections, ema_a, gate)
+        if ts_ms is not None:
+            for t in self._tracks:
+                if t.age == 0:
+                    t.last_ms = float(ts_ms)
 
         for j in unmatched_dets:
             det = detections[j]
@@ -610,6 +674,7 @@ class FaceBodyTracker:
                 ),
                 hits=1,
                 gallery_cost=1.0,
+                last_ms=None if ts_ms is None else float(ts_ms),
             )
             sid, fs, bs, conf, cost = self._match_gallery(
                 det.get("face_emb"), det.get("body_emb"), det.get("alpha", 0.0),
