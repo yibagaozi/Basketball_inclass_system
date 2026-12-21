@@ -374,3 +374,77 @@ def test_segments_counts_new_tracks_and_switches():
     assert seg[0]["switches_per_min"] == 0 and seg[1]["switches_per_min"] == 6.0
     assert seg[0]["persons_per_frame"] == 1.0 and seg[1]["persons_per_frame"] == 38 / 20
     assert seg[0]["near_tie"] == 1.0 and seg[1]["identified"] == 20 / 38
+
+
+def test_parallel_pipeline_with_review(tmp_path, monkeypatch, capsys):
+    """--jobs 2 --review bbbb: review classes first, poses / pieces saved only for them, a finished diagnosis
+    without them is redone (and its grouping after it), review.py build chained, output prefixed per class."""
+    m = _load()
+    data, root = tmp_path / "data", tmp_path / "sessions"
+    monkeypatch.setattr(config, "DATA", data)
+    monkeypatch.setattr(m, "DATA", data)
+    for i, (sid, ts) in enumerate(DATES.items()):
+        _session(data, root, sid, ts, i, f"t4_{sid}")
+    (root / GALLERY).mkdir()
+    for p in range(PEOPLE):
+        d = data / "enrollment" / GALLERY / f"stu_{p:02d}"
+        d.mkdir(parents=True)
+        np.save(d / "body_000.npy", BASE[p].astype(np.float32))
+    calls = []
+    import os
+    import time as _time
+
+    def run(cmd):
+        calls.append(cmd)
+        m._say("tool output line")
+        if "diag_identity.py" in cmd[1]:
+            out = data / "outputs" / "diag" / cmd[cmd.index("--name") + 1]
+            assert "--save-poses" in cmd and "--save-pieces" in cmd
+            assert cmd[cmd.index("--rtmw-cameras") + 1] == "cam_03"
+            (out / "poses.jsonl.gz").write_bytes(b"")
+            (out / "pieces.npz").write_bytes(b"")
+            later = _time.time() + 5
+            os.utime(out / "tracks.jsonl", (later, later))  # the diagnosis wrote new tracks
+        elif "review.py" in cmd[1]:
+            assert cmd[cmd.index("--diag") + 1] == "t4_bbbb2222" and "--force" in cmd
+            assert cmd[cmd.index("--calib-dir") + 1] == "auto" and cmd[cmd.index("--per-type") + 1] == "10"
+
+    monkeypatch.setattr(m, "_run", run)
+    args = argparse.Namespace(name="t4", gallery=GALLERY, sessions=list(DATES), root=str(root), duration=20.0,
+                              start=[f"{s}=0:00" for s in DATES], scan_cam="cam_03", class_size=4,
+                              min_group_frames=5, anchor=None, video=False, redo=None, func=None, jobs=2,
+                              cpu_jobs=None, review=["bbbb"], rtmw_cameras=["cam_03"], calib_dir="auto",
+                              per_type=10, checkpoints=None, ffmpeg=None, sync_json=None)
+    m.cmd_run(args)
+    tools = [Path(c[1]).name for c in calls]
+    assert tools == ["diag_identity.py", "label_tracks.py", "review.py"]  # only the review class had work
+    out = capsys.readouterr().out
+    assert "[bbbb2222] tool output line" in out
+    log = data / "outputs" / "eval_suite" / "t4" / "sessions" / "bbbb2222" / "run.log"
+    assert "tool output line" in log.read_text(encoding="utf-8")
+    assert (data / "outputs" / "eval_suite" / "t4" / "summary.json").is_file()
+    assert m._work_order([m.discover(root, t) for t in DATES], args)[0]["short"] == "bbbb2222"
+
+
+def test_pipeline_reports_failed_class_and_skips_analysis(tmp_path, monkeypatch):
+    m = _load()
+    data, root = tmp_path / "data", tmp_path / "sessions"
+    monkeypatch.setattr(config, "DATA", data)
+    monkeypatch.setattr(m, "DATA", data)
+    for i, (sid, ts) in enumerate(DATES.items()):
+        _session(data, root, sid, ts, i, f"t5_{sid}")
+    import shutil
+
+    shutil.rmtree(data / "outputs" / "diag" / "t5_aaaa1111")
+
+    def run(cmd):
+        raise m.subprocess.CalledProcessError(3, cmd)
+
+    monkeypatch.setattr(m, "_run", run)
+    args = argparse.Namespace(name="t5", gallery=GALLERY, sessions=list(DATES), root=str(root), duration=20.0,
+                              start=[f"{s}=0:00" for s in DATES], scan_cam="cam_03", class_size=4,
+                              min_group_frames=5, anchor=None, video=False, redo=None, func=None, jobs=3)
+    with pytest.raises(SystemExit):
+        m.cmd_run(args)
+    assert not (data / "outputs" / "eval_suite" / "t5" / "summary.json").exists()
+    assert json.loads((data / "outputs" / "eval_suite" / "t5" / "suite.json").read_text(encoding="utf-8"))["sessions"]

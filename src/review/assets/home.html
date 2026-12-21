@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>课后复核</title>
+<style>
+:root{color-scheme:light;--bg:#f5f8fb;--card:#fff;--line:#d9e3ec;--ink:#10223a;--mute:#5a6b80;--head:#e3f1fa;--sky:#1f7fb8;--skybg:#e1f1fb}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 "PingFang SC","Microsoft YaHei","Noto Sans SC",system-ui,sans-serif}
+header{background:var(--head);border-bottom:1px solid var(--line);padding:28px max(3vw,16px) 20px}
+h1{margin:0;font-size:clamp(24px,3.4vw,34px);font-weight:600}
+main{padding:24px max(3vw,16px);max-width:1000px}
+a.row{display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:16px;align-items:center;padding:14px 16px;margin-bottom:10px;border:1px solid var(--line);border-radius:12px;background:var(--card);color:inherit;text-decoration:none}
+a.row:hover{border-color:var(--sky)}
+a.row:focus-visible{outline:3px solid #ff7a1a;outline-offset:2px}
+a.row b{font-size:18px}
+a.row span{color:var(--mute);font-size:15px;font-variant-numeric:tabular-nums}
+.p{display:inline-block;padding:2px 10px;border-radius:999px;background:var(--skybg);color:var(--sky);font-weight:600;font-size:14px}
+</style>
+</head>
+<body>
+<header><h1>课后复核</h1></header>
+<main id="list"></main>
+<script>
+const LESSONS = /*LESSONS*/[];
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+async function progress(){
+  if(!location.protocol.startsWith('http')) return {};
+  try{ const r = await fetch('/api/progress'); return r.ok ? r.json() : {}; }catch(e){ return {}; }
+}
+progress().then(P => {
+  document.getElementById('list').innerHTML = LESSONS.length ? LESSONS.map(l => {
+    const p = P[l.dir] || {};
+    return `<a class="row" href="${encodeURIComponent(l.dir)}/index.html"><b>${esc(l.date||l.short)} ${esc(l.start||'')}</b>
+      <span>人物卡片 ${p.bound!=null?`<span class="p">${p.bound}/${l.cards}</span>`:l.cards}</span>
+      <span>动作 ${p.rated!=null?`<span class="p">${p.rated}/${l.actions}</span>`:l.actions}</span></a>`;
+  }).join('') : '<p>还没有生成任何一节课（python scripts/review.py build …）</p>';
+});
+</script>
+</body>
+</html>

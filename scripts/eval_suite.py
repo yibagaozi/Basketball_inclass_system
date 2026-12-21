@@ -11,6 +11,11 @@
   2. 选时段：扫描整段录像的人数，自动选人最多的 --duration 秒（也可用 --start 指定）
   3. 身份诊断：diag_identity.py（用 --gallery 注册库，与直播相同的检测/跟踪/匹配）
   4. 外观分组：label_tracks.py prepare（逐条轨迹提身体特征，按外观自动分组，生成截图墙）
+  5. （--review）课后复核页面：review.py build（离线复现动作识别 + 提示语 + 片段 + 人物卡片）
+
+--jobs N：同时跑 N 堂课的身份诊断（共用一块显卡，每个约 2–3 GB 显存）；外观分组和复核页面只用
+CPU，在另外的线程里接着做，与下一堂课的诊断重叠。日志每行前面是课程前 8 位，
+每堂课的完整日志另存在 eval_suite/<name>/sessions/<课程>/run.log。
 然后汇总分析，输出 data/outputs/eval_suite/<name>/：
   report.html / report.md   数据分析报告（图表、各项指标、自动结论、核对清单）
   summary.json              全部指标（发给开发分析用）
@@ -31,10 +36,12 @@ import html
 import importlib.util
 import json
 import os
+import queue
 import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from collections import Counter, defaultdict
 from datetime import datetime
@@ -184,13 +191,59 @@ def pick_window(curve: list[tuple[float, int]], duration: float) -> tuple[float,
 # ---------------------------------------------------------------- 3/4. run the existing tools
 
 
+_CTX = threading.local()  # per worker thread: log prefix and log file of the session it works on
+_PROCS: set = set()
+_PRINT = threading.Lock()
+
+
+def _say(text: str) -> None:
+    tag = getattr(_CTX, "tag", None)
+    log = getattr(_CTX, "log", None)
+    with _PRINT:
+        print(f"[{tag}] {text}" if tag else text, flush=True)
+        if log is not None:
+            with open(log, "a", encoding="utf-8") as f:
+                f.write(text + "\n")
+
+
 def _run(cmd: list[str]) -> None:
-    env = dict(os.environ, PYTHONPATH=str(ROOT), PYTHONIOENCODING="utf-8")
-    print("  $ " + " ".join(f'"{c}"' if " " in c else c for c in cmd), flush=True)
-    subprocess.run(cmd, check=True, env=env, cwd=str(ROOT))
+    """Run a tool; its output goes to the console (prefixed with the class when in a worker) and run.log."""
+    env = dict(os.environ, PYTHONPATH=str(ROOT), PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1")
+    _say("  $ " + " ".join(f'"{c}"' if " " in c else c for c in cmd))
+    proc = subprocess.Popen(cmd, env=env, cwd=str(ROOT), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            text=True, encoding="utf-8", errors="replace")
+    _PROCS.add(proc)
+    try:
+        for line in proc.stdout:
+            _say(line.rstrip("\r\n"))
+        rc = proc.wait()
+    finally:
+        _PROCS.discard(proc)
+    if rc != 0:
+        raise subprocess.CalledProcessError(rc, cmd)
+
+
+def _in_review(s: dict, args: argparse.Namespace) -> bool:
+    rv = getattr(args, "review", None)
+    return rv is not None and (not rv or any(s["id"].startswith(t) for t in rv))
+
+
+def _diag_done(run: str, review: bool) -> bool:
+    d = _diag_dir(run)
+    if not (d / "report.md").is_file():
+        return False
+    return not review or ((d / "poses.jsonl.gz").is_file() and (d / "pieces.npz").is_file())
 
 
 def run_session(s: dict, args: argparse.Namespace, suite: Path) -> dict:
+    """All steps of one class in this thread (window, diagnosis, grouping, review)."""
+    prepare_window(s, args, suite)
+    redo = run_diag(s, args)
+    run_cpu_steps(s, args, redo)
+    return s
+
+
+def prepare_window(s: dict, args: argparse.Namespace, suite: Path) -> dict:
     run = f"{args.name}_{s['short']}"
     s["run"] = run
     sdir = suite / "sessions" / s["short"]
@@ -222,22 +275,57 @@ def run_session(s: dict, args: argparse.Namespace, suite: Path) -> dict:
     else:
         dur = args.duration
     s["duration"] = dur
-    cams = [a for c in CAMS if c in s["files"] for a in (f"--{c}", s["files"][c])]
-    start_arg = ["--start", str(s["start"])]
-    if not (_diag_dir(run) / "report.md").is_file():
+    return s
+
+
+def _cams(s: dict) -> list[str]:
+    return [a for c in CAMS if c in s["files"] for a in (f"--{c}", s["files"][c])]
+
+
+def run_diag(s: dict, args: argparse.Namespace) -> bool:
+    """GPU step. Returns True when the diagnosis was (re)run now (later steps then redo too)."""
+    run, dur = s["run"], s["duration"]
+    review = _in_review(s, args)
+    ran = False
+    if not _diag_done(run, review):
         span = f"{dur:.0f} 秒" if dur > 0 else "到录像结尾"
-        print(f"[suite] {s['short']} 身份诊断 {_mmss(s['start'])} 起 {span}", flush=True)
+        extra = " + 保存姿态与人物小段（复核用）" if review else ""
+        _say(f"[suite] {s['short']} 身份诊断 {_mmss(s['start'])} 起 {span}{extra}")
+        rtmw = getattr(args, "rtmw_cameras", None)
         _run([sys.executable, str(ROOT / "scripts" / "diag_identity.py"), "--gallery-session", args.gallery,
-              "--name", run, *cams, *start_arg, "--duration", str(dur)]
-             + ([] if args.video else ["--no-video"]))
+              "--name", run, *_cams(s), "--start", str(s["start"]), "--duration", str(dur)]
+             + ([] if args.video else ["--no-video"])
+             + (["--save-poses", "--save-pieces"] if review else [])
+             + (["--rtmw-cameras", *rtmw] if review and rtmw else []))
+        ran = True
     meta = _diag_dir(run) / "run.json"
     if meta.is_file():  # the span actually covered (a recording can be shorter than asked, or read to its end)
         s["duration"] = float(json.loads(meta.read_text(encoding="utf-8"))["duration"]) or s["duration"]
-    if not (_label_dir(run) / "features.npz").is_file():
-        print(f"[suite] {s['short']} 外观分组", flush=True)
+    return ran
+
+
+def run_cpu_steps(s: dict, args: argparse.Namespace, redo: bool = False) -> None:
+    """Appearance grouping (decodes the videos again) and, with --review, the review pages."""
+    run = s["run"]
+    feats, tracks = _label_dir(run) / "features.npz", _diag_dir(run) / "tracks.jsonl"
+    if not feats.is_file() or (tracks.is_file() and feats.stat().st_mtime < tracks.stat().st_mtime):
+        _say(f"[suite] {s['short']} 外观分组")
         _run([sys.executable, str(ROOT / "scripts" / "label_tracks.py"), "prepare", "--run", run,
-              "--gallery", args.gallery, *cams, *start_arg, "--force"])
-    return s
+              "--gallery", args.gallery, *_cams(s), "--start", str(s["start"]), "--force"])
+    if _in_review(s, args):
+        built = DATA / "outputs" / "review" / f"{s['date']}_{s['short']}" / "build.json"
+        meta = _diag_dir(run) / "run.json"
+        if redo or not built.is_file() or (meta.is_file() and built.stat().st_mtime < meta.stat().st_mtime):
+            _say(f"[suite] {s['short']} 复核页面")
+            cmd = [sys.executable, str(ROOT / "scripts" / "review.py"), "build", "--diag", run,
+                   "--calib-dir", str(getattr(args, "calib_dir", None) or "auto"),
+                   "--per-type", str(getattr(args, "per_type", 40))]
+            for opt in ("checkpoints", "ffmpeg", "sync_json"):
+                if getattr(args, opt, None):
+                    cmd += [f"--{opt.replace('_', '-')}", str(getattr(args, opt))]
+            if redo:
+                cmd.append("--force")
+            _run(cmd)
 
 
 # ---------------------------------------------------------------- per-session analysis
@@ -1199,6 +1287,77 @@ def analyse(suite: Path, cfg: dict, sessions: list[dict]) -> Path:
     return suite / "report.html"
 
 
+def _work_order(sessions: list[dict], args: argparse.Namespace) -> list[dict]:
+    """Review classes first (their pages are wanted first), then the longest recordings first."""
+    def size(s: dict) -> int:
+        return sum(Path(f).stat().st_size for f in s["files"].values() if Path(f).is_file())
+    return sorted(sessions, key=lambda s: (not _in_review(s, args), -size(s)))
+
+
+def run_pipeline(sessions: list[dict], args: argparse.Namespace, on_done: Callable[[dict], None]) -> dict[str, str]:
+    """--jobs diagnoses at a time on the GPU; grouping / review pages on --cpu-jobs other threads.
+
+    Returns {class id: error} for classes that failed (the others are finished)."""
+    jobs = max(1, int(getattr(args, "jobs", 1) or 1))
+    cpu_jobs = max(1, int(getattr(args, "cpu_jobs", None) or jobs))
+    gpu_q: queue.Queue = queue.Queue()
+    cpu_q: queue.Queue = queue.Queue()
+    for s in _work_order(sessions, args):
+        gpu_q.put(s)
+    errors: dict[str, str] = {}
+
+    def bind(s: dict) -> None:
+        _CTX.tag = s["short"] if jobs > 1 or cpu_jobs > 1 else None
+        _CTX.log = _suite_dir(args.name) / "sessions" / s["short"] / "run.log"
+
+    def gpu_worker() -> None:
+        while True:
+            try:
+                s = gpu_q.get_nowait()
+            except queue.Empty:
+                return
+            bind(s)
+            try:
+                cpu_q.put((s, run_diag(s, args)))
+            except Exception as exc:  # noqa: BLE001 — report, keep the other classes going
+                errors[s["id"]] = f"{type(exc).__name__}: {exc}"
+                _say(f"[suite] {s['short']} 身份诊断失败：{errors[s['id']]}")
+
+    def cpu_worker() -> None:
+        while True:
+            item = cpu_q.get()
+            if item is None:
+                return
+            s, redo = item
+            bind(s)
+            try:
+                run_cpu_steps(s, args, redo)
+                on_done(s)
+            except Exception as exc:  # noqa: BLE001
+                errors[s["id"]] = f"{type(exc).__name__}: {exc}"
+                _say(f"[suite] {s['short']} 失败：{errors[s['id']]}")
+
+    gpus = [threading.Thread(target=gpu_worker, daemon=True) for _ in range(jobs)]
+    cpus = [threading.Thread(target=cpu_worker, daemon=True) for _ in range(cpu_jobs)]
+    for t in gpus + cpus:
+        t.start()
+    try:
+        for t in gpus:
+            while t.is_alive():
+                t.join(0.5)
+        for _ in cpus:
+            cpu_q.put(None)
+        for t in cpus:
+            while t.is_alive():
+                t.join(0.5)
+    except KeyboardInterrupt:
+        print("\n[suite] 中断：结束正在运行的子进程…（已完成的课下次自动跳过）", flush=True)
+        for proc in list(_PROCS):
+            proc.terminate()
+        raise
+    return errors
+
+
 def cmd_run(args: argparse.Namespace) -> None:
     suite = _suite_dir(args.name)
     suite.mkdir(parents=True, exist_ok=True)
@@ -1211,13 +1370,28 @@ def cmd_run(args: argparse.Namespace) -> None:
                 if d.is_dir():
                     print(f"[suite] --redo：删除 {d}", flush=True)
                     shutil.rmtree(d)
-    for i, s in enumerate(sessions, 1):
+    for i, s in enumerate(sessions, 1):  # pick windows first (one GPU scan at a time, in this process)
         print(f"\n[suite] ({i}/{len(sessions)}) {s['date']} {s['id']}  录像 {s['ts']}", flush=True)
         if s["other_recordings"]:
             print(f"[suite]   该课还有其他录像 {s['other_recordings']}，按数据量选用 {s['ts']}", flush=True)
-        run_session(s, args, suite)
-        (suite / "suite.json").write_text(json.dumps({"config": cfg, "sessions": sessions}, ensure_ascii=False,
-                                                     indent=1), encoding="utf-8")
+        prepare_window(s, args, suite)
+        (suite / "sessions" / s["short"]).mkdir(parents=True, exist_ok=True)
+    lock = threading.Lock()
+
+    def save(_s: dict | None = None) -> None:
+        with lock:
+            (suite / "suite.json").write_text(json.dumps({"config": cfg, "sessions": sessions}, ensure_ascii=False,
+                                                         indent=1), encoding="utf-8")
+
+    t0 = time.time()
+    errors = run_pipeline(sessions, args, save)
+    save()
+    if errors:
+        print(f"\n[suite] {len(errors)} 堂课没完成（{time.time() - t0:.0f}s）：", flush=True)
+        for sid, err in errors.items():
+            print(f"  {sid}: {err}", flush=True)
+        sys.exit("修好后重跑同一条命令，已完成的课自动跳过")
+    print(f"\n[suite] 全部课程处理完（{time.time() - t0:.0f}s），开始分析", flush=True)
     analyse(suite, cfg, sessions)
 
 
@@ -1251,6 +1425,17 @@ def main() -> None:
     r.add_argument("--segment", type=float, default=300.0, help="随时间变化表的分段长度（秒，默认 300）")
     r.add_argument("--redo", nargs="*", default=None,
                    help="这些课的诊断和外观分组删掉重做（保留已选的时段），如 --redo 6cb8f2bb 1d8bd393")
+    r.add_argument("--jobs", type=int, default=1, help="同时跑几堂课的身份诊断（共用显卡；16 GB 显存建议 3）")
+    r.add_argument("--cpu-jobs", type=int, default=None, help="同时做几堂课的外观分组 / 复核页面（默认同 --jobs）")
+    r.add_argument("--review", nargs="*", default=None,
+                   help="这些课顺便生成课后复核页面（不写课程 = 全部）：诊断时保存姿态和人物小段，之后跑 review.py build")
+    r.add_argument("--rtmw-cameras", nargs="*", default=None,
+                   help="复核课的诊断用哪些机位跑 RTMW 姿态（默认按 live.yaml，与直播一致；cam_03 更快）")
+    r.add_argument("--calib-dir", default="auto", help="复核时算角度用的标定目录（默认 data/calibration 下最新的 live_*）")
+    r.add_argument("--sync-json", default=None, help="复核时的机位时间偏移（默认 0）")
+    r.add_argument("--checkpoints", default=None, help="提示语词表 checkpoints.yaml 或边缘端 jar")
+    r.add_argument("--per-type", type=int, default=40, help="复核页面每类动作最多几个（默认 40）")
+    r.add_argument("--ffmpeg", default=None, help="截片段用的 ffmpeg（默认在 PATH 里找）")
     r.set_defaults(func=cmd_run)
     p = sub.add_parser("report", help="只重新分析并生成报告")
     p.add_argument("--name", required=True)

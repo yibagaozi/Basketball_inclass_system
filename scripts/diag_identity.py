@@ -11,9 +11,12 @@
                      同一张墙里出现不同的人 = 多人被认成了同一个学号
   cam_0X.mp4         带框标注视频：学号、置信度、人脸/身体相似度、第二候选（--no-video 关闭）
   tracks.jsonl       每帧每条轨迹的明细（含前 3 名候选的人脸/身体/衣着相似度）
+  poses.jsonl.gz     （--save-poses）每帧的姿态与身份，即直播推进环形缓冲的内容，供离线复现动作识别
+  pieces.npz, pieces/（--save-pieces）每条轨迹按 ≤3 秒切段，每段一张截图 + 身体特征，供课后人物绑定
 
-与直播的差别：不跑 RTMW 姿态（身份判断不用它），不推送 edge；--stride N 每 N 帧处理一帧
-（N>1 时轨迹关联与直播不同，默认 1 与直播一致）。
+与直播的差别：默认不跑 RTMW 姿态（身份判断不用它；--save-poses 时按 live.yaml 跑，与直播一致），
+不推送 edge；--stride N 每 N 帧处理一帧（N>1 时轨迹关联与直播不同，默认 1 与直播一致）。
+解码在每个机位各一个线程里提前进行（--no-prefetch 关闭），与显卡推理重叠。
 """
 
 from __future__ import annotations
@@ -288,8 +291,31 @@ def _track_records(tracker: Any) -> list[dict[str, Any]]:
     return out
 
 
+def _rtmw_cameras(arg: list[str] | None, save_poses: bool) -> list[str] | None:
+    """--rtmw-cameras: none / all / live / cam list. Default: none, or live when saving poses."""
+    if arg is None:
+        arg = ["live"] if save_poses else ["none"]
+    words = [a.strip() for a in arg if a.strip()]
+    if not words or words == ["none"]:
+        return []
+    if words == ["all"]:
+        return None
+    if words == ["live"]:
+        from src.streaming.live_config import load_live_config
+
+        cams = (load_live_config().get("inference") or {}).get("rtmw_cameras")
+        if cams is None:
+            return None
+        return [cams] if isinstance(cams, str) else [str(c) for c in cams]
+    bad = [w for w in words if w not in POSE_CAMS]
+    if bad:
+        sys.exit(f"--rtmw-cameras 不认识 {bad}（可用 none / all / live / {' '.join(POSE_CAMS)}）")
+    return words
+
+
 def main() -> None:
     from src.identity.enrollment import EnrollmentGallery
+    from src.review.store import DirectReader, FrameReader, PieceCollector, PoseWriter, match_track_ids
     from src.streaming.fast_path import TimestampRingBuffer
     from src.streaming.live_perception import LivePerception
 
@@ -305,6 +331,14 @@ def main() -> None:
     ap.add_argument("--seek", choices=["decode", "msec"], default="decode",
                     help="定位到 --start 的方式：decode 逐帧跳过（默认，录像索引损坏也准确）；msec 容器定位（快，仅限修复过的录像）")
     ap.add_argument("--video-width", type=int, default=1280)
+    ap.add_argument("--save-poses", action="store_true",
+                    help="保存每帧姿态与身份（poses.jsonl.gz），供 review.py 离线复现动作识别")
+    ap.add_argument("--save-pieces", action="store_true",
+                    help="轨迹按 ≤--piece-sec 秒切段，每段存一张截图和身体特征（pieces/），供课后人物绑定")
+    ap.add_argument("--piece-sec", type=float, default=3.0)
+    ap.add_argument("--rtmw-cameras", nargs="*", default=None,
+                    help="哪些机位跑 RTMW-133 姿态：none（默认）/ all / live（按 live.yaml，--save-poses 时的默认）/ 机位列表")
+    ap.add_argument("--no-prefetch", action="store_true", help="不用解码线程（逐帧顺序读，排查问题用）")
     args = ap.parse_args()
 
     files = {c: getattr(args, c) for c in POSE_CAMS if getattr(args, c)}
@@ -335,14 +369,27 @@ def main() -> None:
         sys.exit(f"注册库为空：{DATA / 'enrollment' / args.gallery_session}")
     names = {s: str((gallery.load_student(s).get("meta") or {}).get("display_name") or "") for s in students}
     rings = {c: TimestampRingBuffer() for c in CAMS}
-    per = LivePerception(args.gallery_session, rings, gallery=gallery, rtmw_cameras=[])
-    print(f"[diag] 加载模型…（注册库 {len(students)} 人）", flush=True)
+    rtmw = _rtmw_cameras(args.rtmw_cameras, args.save_poses)
+    per = LivePerception(args.gallery_session, rings, gallery=gallery, rtmw_cameras=rtmw)
+    print(f"[diag] 加载模型…（注册库 {len(students)} 人；RTMW 姿态："
+          f"{'全部机位' if rtmw is None else (','.join(rtmw) or '不跑')}）", flush=True)
     per.preload(ball=False)
 
     name = args.name or time.strftime("diag_%Y%m%d_%H%M%S")
     out = DATA / "outputs" / "diag" / name
     diag = Diagnosis(out, args.gallery_session, names, video_width=args.video_width,
                      fps=fps / stride, write_video=not args.no_video)
+    poses = PoseWriter(out / "poses.jsonl.gz") if args.save_poses else None
+
+    def _embed_crop(crop: np.ndarray):  # the live body-ReID model, on the piece's crop
+        body = per._body
+        return body.embed(crop, [0.0, 0.0, float(crop.shape[1]), float(crop.shape[0])]) if body else None
+
+    pieces = PieceCollector(out, _embed_crop, piece_sec=args.piece_sec) if args.save_pieces else None
+    frame_size: dict[str, list[int]] = {}
+    readers = {cam: (DirectReader(cap, stride) if args.no_prefetch else FrameReader(cap, stride))
+               for cam, cap in caps.items()}
+    first_frame = {cam: int(round(start * cam_fps[cam])) for cam in caps}
     to_end = args.duration <= 0
     if to_end:  # whole recording: stop when every camera runs out; the frame count is only for the ETA
         counts = [c.get(cv2.CAP_PROP_FRAME_COUNT) or 0 for c in caps.values()]
@@ -359,15 +406,20 @@ def main() -> None:
     for k in range(n_steps):
         t_sec = start + k * stride / fps
         alive = False
-        for cam, cap in caps.items():
-            for _ in range(stride - 1):
-                cap.grab()
-            ok, bgr = cap.read()
+        for cam, rd in readers.items():
+            ok, bgr = rd.read()
             if not ok or bgr is None:
                 continue
             alive = True
-            per._pose_payload(cam, bgr, ts_ms=t_sec * 1000.0)
-            diag.add_frame(cam, t_sec, bgr, _track_records(per._tracker(cam)))
+            payload = per._pose_payload(cam, bgr, ts_ms=t_sec * 1000.0)
+            records = _track_records(per._tracker(cam))
+            frame_size.setdefault(cam, [int(bgr.shape[1]), int(bgr.shape[0])])
+            if poses is not None:
+                persons = payload.get("persons") or []
+                poses.write(cam, t_sec, first_frame[cam] + k * stride, persons, match_track_ids(persons, records))
+            if pieces is not None:
+                pieces.add(cam, t_sec, bgr, records)
+            diag.add_frame(cam, t_sec, bgr, records)
         if not alive:
             break
         t_last = t_sec
@@ -376,16 +428,25 @@ def main() -> None:
             el = time.time() - t_begin
             print(f"[diag] {_mmss(t_sec)}  {done:5.1%}  已用 {el:.0f}s  预计还需 {max(0.0, el / done - el):.0f}s",
                   flush=True)
+    for rd in readers.values():
+        rd.close()
     for cap in caps.values():
         cap.release()
+    if poses is not None:
+        poses.close()
+    if pieces is not None:
+        pieces.close()
     report = diag.close(students, {
         "注册库": f"{args.gallery_session}（{len(students)} 人）",
         "录像": "；".join(f"{c}={Path(f).name}" for c, f in files.items()),
         "时间段": f"{_mmss(start)}–{_mmss(t_last)}（{t_last - start:.0f} 秒），stride={stride}",
     })
     covered = t_last - start + stride / fps if k >= 0 else 0.0
-    (out / "run.json").write_text(json.dumps({"start": start, "fps": fps, "stride": stride, "end": t_last,
-                                              "duration": covered, "to_end": to_end}), encoding="utf-8")
+    (out / "run.json").write_text(json.dumps({
+        "start": start, "fps": fps, "stride": stride, "end": t_last, "duration": covered, "to_end": to_end,
+        "files": files, "cam_fps": cam_fps, "frame_size": frame_size, "gallery": args.gallery_session,
+        "rtmw_cameras": rtmw, "poses": bool(args.save_poses), "pieces": bool(args.save_pieces),
+        "piece_sec": args.piece_sec, "complete": True}, ensure_ascii=False), encoding="utf-8")
     print(f"[diag] 完成 → {report}", flush=True)
 
 

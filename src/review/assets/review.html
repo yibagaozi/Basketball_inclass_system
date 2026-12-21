@@ -1,0 +1,529 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>课后复核</title>
+<style>
+:root{color-scheme:light;--bg:#f5f8fb;--card:#ffffff;--panel:#eef3f8;--line:#d9e3ec;--ink:#10223a;--mute:#5a6b80;--head:#e3f1fa;--sky:#1f7fb8;--skybg:#e1f1fb;--or:#ff7a1a;--orbg:#fff0e4;--ortx:#a84400;--brick:#c8371e}
+*{box-sizing:border-box;min-width:0}
+[hidden]{display:none!important}
+body{background:var(--bg);color:var(--ink);font:16px/1.55 "PingFang SC","Microsoft YaHei","Noto Sans SC",system-ui,sans-serif;overflow-x:clip;margin:0}
+h1,h2,h3{font-weight:600;line-height:1.15;margin:0}
+.band{padding:clamp(16px,2.5vw,28px) max(3vw,16px)}
+.wrap{max-width:1400px;margin:0 auto}
+header.band{background:var(--head);padding-bottom:0;border-bottom:1px solid var(--line)}
+.top{display:flex;align-items:baseline;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:12px}
+header h1{font-size:clamp(24px,3.4vw,34px)}
+header h1 a{color:inherit;text-decoration:none}
+#save{font-size:14px;color:var(--mute)}
+#save.warn{color:var(--ortx)}
+nav{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:-1px}
+nav a{display:inline-flex;align-items:center;gap:8px;min-height:46px;padding:0 20px;border-radius:12px 12px 0 0;text-decoration:none;color:var(--mute);font-weight:600;border:1px solid transparent}
+nav a[aria-selected=true]{background:var(--bg);color:var(--ink);border-color:var(--line);border-bottom-color:var(--bg)}
+nav a span{font-weight:400;font-size:14px}
+button,input{font:inherit;color:inherit}
+button{min-height:44px;padding:0 14px;border-radius:10px;border:1px solid var(--line);background:var(--card);cursor:pointer}
+button:hover:not(:disabled){border-color:var(--sky)}
+button:disabled{opacity:.45;cursor:default}
+button:focus-visible,input:focus-visible,a:focus-visible{outline:3px solid var(--or);outline-offset:2px}
+button.on{background:var(--skybg);border-color:var(--sky);color:var(--sky);font-weight:600}
+button.bad.on{background:var(--orbg);border-color:var(--or);color:var(--ortx)}
+button.on kbd{background:transparent;border-color:currentColor}
+input[type=search]{min-height:44px;font-size:16px;padding:0 12px;border-radius:10px;border:1px solid var(--line);background:var(--card);width:100%}
+kbd{font:600 13px/1 system-ui,sans-serif;border:1px solid var(--line);border-bottom-width:2px;border-radius:5px;padding:2px 5px;background:var(--panel);margin-left:4px}
+.mute{color:var(--mute)}
+.bar{display:flex;flex-wrap:wrap;gap:12px 20px;align-items:center;justify-content:space-between;margin-bottom:18px}
+.prog{flex:1 1 260px;max-width:520px}
+.prog .track{height:10px;border-radius:6px;background:var(--line);overflow:hidden;margin-top:6px}
+.prog .track i{display:block;height:100%;background:var(--sky)}
+.tag{display:inline-block;padding:2px 9px;border-radius:999px;font-size:14px;font-weight:600}
+.tag.ok,.tag.praise{background:var(--skybg);color:var(--sky)}
+.tag.fix,.tag.correct{background:var(--orbg);color:var(--ortx)}
+.tag.safety{background:#fde6e1;color:var(--brick)}
+.tag.gray{background:var(--panel);color:var(--mute)}
+.empty{padding:40px;border:1px dashed var(--line);border-radius:14px;text-align:center;color:var(--mute)}
+/* binding */
+.bgrid{display:grid;grid-template-columns:300px minmax(0,1fr);gap:22px;align-items:start}
+.side{position:sticky;top:12px;max-height:calc(100vh - 24px);display:flex;flex-direction:column;gap:10px;border:1px solid var(--line);border-radius:14px;padding:12px;background:var(--card)}
+.shead{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.shead h3{font-size:18px}
+.imsg{margin:0;padding:8px 10px;border-radius:8px;background:var(--skybg);font-size:14px}
+.imsg.warn{background:var(--orbg)}
+.roster{overflow:auto;display:flex;flex-direction:column;gap:2px}
+.stu{display:grid;grid-template-columns:36px minmax(0,1fr) auto;gap:10px;align-items:center;text-align:left;padding:6px 8px;border-radius:10px;border-color:transparent;background:transparent}
+.stu:hover:not(:disabled){background:var(--panel);border-color:transparent}
+.stu .ini{width:36px;height:36px;border-radius:50%;display:grid;place-items:center;background:var(--skybg);color:var(--sky);font-weight:600;font-size:16px}
+.stu b{display:block;font-size:16px}
+.stu span{display:block;font-size:14px;color:var(--mute);font-variant-numeric:tabular-nums;letter-spacing:.02em}
+.stu em{font-style:normal;font-size:13px;font-weight:600;background:var(--skybg);color:var(--sky);border-radius:999px;padding:1px 8px}
+.stu.dim{display:none}
+@media(max-width:880px){.bgrid{grid-template-columns:minmax(0,1fr)}.side{position:static;max-height:none}.roster{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));max-height:300px}}
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:14px}
+.card{border:2px solid var(--line);border-radius:14px;padding:8px;background:var(--card);display:flex;flex-direction:column;gap:8px;cursor:pointer}
+.card.sel{border-color:var(--or);box-shadow:0 0 0 3px color-mix(in srgb,var(--or) 22%,transparent)}
+.card.done{background:var(--panel)}
+.card.done .crops{opacity:.75}
+.card.kid{border-style:dashed}
+.crops{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1fr);gap:4px}
+figure{margin:0;position:relative;overflow:hidden;border-radius:8px;background:var(--panel)}
+figure img{display:block;width:100%;height:100%;object-fit:cover}
+.big{aspect-ratio:1/2}
+.thumbs{display:grid;grid-template-rows:repeat(3,minmax(0,1fr));gap:4px}
+figcaption{position:absolute;left:3px;bottom:3px;font-size:12px;line-height:1;padding:2px 4px;border-radius:4px;background:rgba(255,255,255,.85);color:var(--ink)}
+.meta{font-size:14px;color:var(--mute)}
+.meta b{color:var(--ink)}
+.status{min-height:28px}
+.status .tag{font-size:15px;white-space:normal}
+.acts{display:flex;flex-wrap:wrap;gap:6px}
+.acts button{flex:1 1 auto;padding:0 10px}
+/* rating */
+.rgrid{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(0,1fr);gap:24px;align-items:start}
+@media(max-width:880px){.rgrid{grid-template-columns:minmax(0,1fr)}}
+.video{position:relative;border-radius:14px;overflow:hidden;border:1px solid var(--line);background:#0d1520;aspect-ratio:16/9}
+.video video,.video canvas{position:absolute;inset:0;width:100%;height:100%}
+.video video{object-fit:contain}
+.video .none{position:absolute;inset:0;display:grid;place-items:center;color:#c9d4df}
+.tl{position:relative;height:34px;margin-top:10px;border-radius:8px;overflow:hidden;font-size:13px;background:var(--card);border:1px solid var(--line);cursor:pointer}
+.tl span{position:absolute;top:0;bottom:0;display:flex;align-items:center;justify-content:center;border-right:1px solid var(--line);white-space:nowrap;overflow:hidden;background:var(--panel)}
+.tl span.rel{background:var(--orbg)}
+.tl .ph{position:absolute;top:0;bottom:0;width:3px;background:var(--or);left:0;pointer-events:none}
+.vbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:10px}
+.q{border:1px solid var(--line);border-radius:14px;padding:16px;margin-bottom:14px;background:var(--card)}
+.q h3{font-size:20px;margin-bottom:10px}
+.row{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.row+.row{margin-top:8px}
+.row .lab{color:var(--mute);margin-right:4px}
+.cue{border-top:1px solid var(--line);padding:12px 0 4px}
+.cue:first-of-type{border-top:0;padding-top:0}
+.cue .txt{font-size:18px;margin:6px 0 10px}
+.cue .hd{display:flex;flex-wrap:wrap;gap:6px;align-items:center;font-size:15px;color:var(--mute)}
+.nav{display:flex;gap:8px;align-items:center;justify-content:space-between;flex-wrap:wrap}
+.filter{display:flex;gap:6px;flex-wrap:wrap}
+.filter button{min-height:36px;font-size:14px}
+section h2{font-size:24px}
+</style>
+</head>
+<body>
+<header class="band">
+  <div class="wrap">
+    <div class="top"><h1><a href="../index.html" id="title">课后复核</a></h1><span id="save"></span></div>
+    <nav>
+      <a href="#bind" id="t-bind">绑定学号 <span id="n-bind"></span></a>
+      <a href="#rate" id="t-rate">动作判定 <span id="n-rate"></span></a>
+    </nav>
+  </div>
+</header>
+<main>
+  <section id="bind" class="band"><div class="wrap">
+    <div class="bar">
+      <div class="prog"><span id="bprog"></span><div class="track"><i id="btrack"></i></div></div>
+      <button id="bexp">导出</button>
+    </div>
+    <div class="bgrid">
+      <aside class="side">
+        <div class="shead"><h3 id="rtitle">学生名单</h3><button id="imp">导入 Excel</button><input type="file" id="xl" accept=".xlsx,.csv" hidden></div>
+        <p class="imsg" id="imsg" hidden></p>
+        <input type="search" id="find" placeholder="姓名或学号，回车绑定" autocomplete="off">
+        <div class="roster" id="roster"></div>
+      </aside>
+      <div class="cards" id="cards"></div>
+    </div>
+  </div></section>
+
+  <section id="rate" class="band" hidden><div class="wrap">
+    <div class="bar">
+      <div class="filter" id="filter"></div>
+      <button id="rexp">导出</button>
+    </div>
+    <div class="rgrid">
+      <div>
+        <div class="video" id="video"><video id="vid" muted playsinline loop preload="auto"></video><canvas id="cv"></canvas><div class="none" id="novid" hidden>没有片段</div></div>
+        <div class="tl" id="tl"></div>
+        <div class="vbar">
+          <button id="play">❚❚ 暂停<kbd>空格</kbd></button>
+          <button id="slow">0.5×</button>
+          <span class="mute" id="vmeta"></span>
+        </div>
+      </div>
+      <div>
+        <div class="q" id="q1"></div>
+        <div class="q" id="q2" hidden></div>
+        <div class="nav">
+          <button id="prev">← 上一个</button>
+          <span id="pos" class="mute"></span>
+          <button id="next">下一个 →</button>
+        </div>
+      </div>
+    </div>
+  </div></section>
+</main>
+<script src="data.js"></script>
+<script src="../roster.js" onerror="void 0"></script>
+<script>
+{
+const D = window.REVIEW || {lesson:{},cards:[],nodes:{},actions:[],types:{}};
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const mmss = s => { s=Math.max(0,Math.round(s)); const h=Math.floor(s/3600), m=Math.floor(s%3600/60), x=String(s%60).padStart(2,'0'); return h?`${h}:${String(m).padStart(2,'0')}:${x}`:`${m}:${x}`; };
+const TYPES = D.types, TK = Object.keys(TYPES);
+const KIND = {correct:'纠正',praise:'表扬',safety:'安全'};
+const WHY = ['与动作不符','说法不清','不是重点'];
+const XLSX_URL = 'https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js';
+const LID = D.lesson.id || 'lesson';
+const SERVED = location.protocol.startsWith('http');
+const LKEY = 'review:'+LID, RKEY = 'review:roster';
+const CK = D.cardsKey||'', AK = D.actionsKey||'';  // saved state only applies to the same cards / actions
+const N = D.nodes, A = D.actions;
+document.title = `${D.lesson.date||''} 课后复核`;
+$('#title').textContent = `${D.lesson.date||''} ${D.lesson.start||''} 课后复核`;
+
+/* ---------- state ---------- */
+let S = {binds:{}, R:{}, sel:0, cur:0, filter:'all'};
+let students = [];
+const store = {
+  get(k){ try{ return JSON.parse(localStorage.getItem(k)||'null'); }catch(e){ return null; } },
+  set(k,v){ try{ localStorage.setItem(k,JSON.stringify(v)); }catch(e){} }
+};
+async function api(path, body){
+  const r = await fetch(path, body===undefined ? {} : {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  if(!r.ok) throw new Error(await r.text());
+  return r.json();
+}
+let saveTimer = null, saveDirty = new Set();
+function note(t, warn){ const e=$('#save'); e.textContent=t; e.className=warn?'warn':''; }
+function persist(kind){
+  store.set(LKEY, {binds:S.binds, R:S.R, sel:S.sel, cur:S.cur, filter:S.filter, ck:CK, ak:AK});
+  if(!SERVED){ note('保存在本浏览器，完成后点“导出”'); return; }
+  saveDirty.add(kind);
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(async ()=>{
+    const kinds=[...saveDirty]; saveDirty.clear();
+    try{
+      for(const k of kinds) await api(`/api/save/${encodeURIComponent(DIR)}/${k}`, k==='bindings'?bindingsDoc():ratingsDoc());
+      note('已保存 '+new Date().toLocaleTimeString());
+    }catch(e){ kinds.forEach(k=>saveDirty.add(k)); note('保存失败，稍后重试：'+e.message, true); }
+  }, 600);
+}
+const DIR = decodeURIComponent(location.pathname.replace(/\/(index\.html)?$/,'').split('/').pop()||'');
+
+/* ---------- roster ---------- */
+function loadXlsx(){
+  if(window.XLSX) return Promise.resolve();
+  return new Promise((ok,fail)=>{ const sc=document.createElement('script'); sc.src=XLSX_URL; sc.onload=ok; sc.onerror=()=>fail(new Error('Excel 解析库加载失败（离线时请另存为 CSV 再导入）')); document.head.appendChild(sc); });
+}
+function splitCsv(line){
+  const out=[]; let cur='', q=false;
+  for(const ch of line){
+    if(ch==='"'){ q=!q; continue; }
+    if(!q && (ch===','||ch==='，'||ch==='\t')){ out.push(cur); cur=''; continue; }
+    cur+=ch;
+  }
+  out.push(cur); return out.map(x=>x.trim());
+}
+function parseRoster(rows){
+  rows = rows.map(r=>r.map(c=>String(c??'').trim()));
+  let hi = rows.findIndex(r=>r.some(c=>/学号/.test(c)) && r.some(c=>/姓名|名字/.test(c)));
+  let ci, ni;
+  if(hi>=0){ ci=rows[hi].findIndex(c=>/学号/.test(c)); ni=rows[hi].findIndex(c=>/姓名|名字/.test(c)); rows=rows.slice(hi+1); }
+  else {
+    const body = rows.filter(r=>r.some(Boolean)).slice(0,30), w = Math.max(0,...body.map(r=>r.length));
+    const score = j => body.filter(r=>/^\d{10}$/.test((r[j]||'').replace(/\s/g,''))).length;
+    ci = [...Array(w).keys()].sort((a,b)=>score(b)-score(a))[0];
+    ni = [...Array(w).keys()].find(j=>j!==ci && body.some(r=>/[\u4e00-\u9fa5A-Za-z]/.test(r[j]||'')));
+  }
+  const ok=[], seen=new Set(); let bad=0, dup=0;
+  rows.forEach(r=>{
+    if(!r.some(Boolean)) return;
+    const no=(r[ci]||'').replace(/\s/g,''), name=ni==null?'':(r[ni]||'');
+    if(!/^\d{10}$/.test(no)||!name){ bad++; return; }
+    if(seen.has(no)){ dup++; return; }
+    seen.add(no); ok.push({no,name});
+  });
+  return {students:ok, skipped:bad, duplicates:dup};
+}
+async function importFile(f){
+  const m=$('#imsg');
+  try{
+    let res;
+    if(SERVED){
+      const r = await fetch('/api/roster/parse?name='+encodeURIComponent(f.name),{method:'POST',body:await f.arrayBuffer()});
+      if(!r.ok) throw new Error(await r.text());
+      res = await r.json();
+    } else if(/\.csv$/i.test(f.name)){
+      let txt = new TextDecoder('utf-8').decode(await f.arrayBuffer());
+      if(txt.includes('\uFFFD')) txt = new TextDecoder('gbk').decode(await f.arrayBuffer());
+      res = parseRoster(txt.replace(/^\uFEFF/,'').split(/\r?\n/).map(splitCsv));
+    } else {
+      await loadXlsx();
+      const wb = XLSX.read(await f.arrayBuffer());
+      res = parseRoster(XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]],{header:1,raw:false,defval:''}));
+    }
+    if(!res.students.length) throw new Error('没有找到“学号 + 姓名”两列，或学号不是 10 位数字');
+    students = res.students;
+    if(SERVED) await api('/api/roster',{students, source:f.name});
+    store.set(RKEY, {students});
+    const keep = new Set(students.map(s=>s.no)); let cleared = 0;
+    for(const [k,v] of Object.entries(S.binds)) if(v&&v.no&&!keep.has(v.no)){ delete S.binds[k]; cleared++; }
+    if(cleared) persist('bindings');
+    m.className = 'imsg'+(res.skipped||res.duplicates||cleared?' warn':'');
+    m.textContent = `已导入 ${students.length} 人`+(res.skipped?`，${res.skipped} 行跳过（学号不是 10 位或缺姓名）`:'')+(res.duplicates?`，${res.duplicates} 个重复学号`:'')+(cleared?`，${cleared} 张卡原先绑的学号不在新名单里，已清空`:'');
+  }catch(e){ m.className='imsg warn'; m.textContent = `导入失败：${e.message}`; }
+  m.hidden=false; $('#find').value=''; renderBind();
+}
+$('#imp').addEventListener('click',()=>$('#xl').click());
+$('#xl').addEventListener('change',e=>{ const f=e.target.files[0]; if(f) importFile(f); e.target.value=''; });
+const stuOf = no => students.find(x=>x.no===no);
+const label = no => { const s=stuOf(no); return s ? `${s.name} ${s.no}` : no; };
+
+/* ---------- binding ---------- */
+function shown(){
+  const out=[];
+  const walk = id => { const n=N[id], b=S.binds[id]; if(b&&b.mix&&n.kids){ n.kids.forEach(walk); } else out.push(id); };
+  D.cards.forEach(walk);
+  return out;
+}
+const parentOf = {}; Object.values(N).forEach(n=>(n.kids||[]).forEach(k=>parentOf[k]=n.id));
+function renderBind(){
+  const ids = shown(); S.sel = Math.min(S.sel, Math.max(0, ids.length-1));
+  const total = ids.reduce((a,id)=>a+N[id].durS,0) || 1;
+  const done = ids.filter(id=>S.binds[id]), doneDur = done.reduce((a,id)=>a+N[id].durS,0);
+  $('#bprog').textContent = `已处理 ${done.length} / ${ids.length} 张，覆盖出场时间 ${Math.round(doneDur/total*100)}%`;
+  $('#btrack').style.width = (doneDur/total*100)+'%';
+  $('#n-bind').textContent = ids.length ? `${done.length}/${ids.length}` : '';
+  $('#rtitle').textContent = `学生名单 ${students.length} 人`;
+  const cnt = {}; ids.forEach(id=>{ const b=S.binds[id]; if(b&&b.no) cnt[b.no]=(cnt[b.no]||0)+1; });
+  $('#roster').innerHTML = students.length ? students.map(st=>`<button class="stu" data-no="${esc(st.no)}"><span class="ini">${esc(st.name.slice(0,1)||'?')}</span><div><b>${esc(st.name)}</b><span>${esc(st.no)}</span></div>${cnt[st.no]?`<em>${cnt[st.no]}</em>`:'<i></i>'}</button>`).join('') : '<p class="mute">先导入名单（Excel 或 CSV，含“学号”“姓名”两列）</p>';
+  filterRoster();
+  if(!ids.length){ $('#cards').innerHTML = '<div class="empty">这节课没有人物卡片</div>'; return; }
+  $('#cards').innerHTML = ids.map((id,i)=>{
+    const n=N[id], b=S.binds[id];
+    let status='', acts;
+    if(b&&b.no){ status=`<span class="tag ok">${esc(label(b.no))}</span>`; acts=`<button data-a="undo">撤销<kbd>U</kbd></button>`; }
+    else if(b&&b.none){ status=`<span class="tag gray">不是学生</span>`; acts=`<button data-a="undo">撤销<kbd>U</kbd></button>`; }
+    else acts=`<button data-a="none">不是学生<kbd>X</kbd></button><button data-a="mix" ${n.kids?'':'disabled'}>混杂<kbd>M</kbd></button>${parentOf[id]?`<button data-a="undo">合并<kbd>U</kbd></button>`:''}`;
+    const th = n.thumbs.map(t=>`<figure><img loading="lazy" src="${esc(t.img)}" alt=""><figcaption>${esc(t.cam.slice(-2))} ${mmss(t.t)}</figcaption></figure>`).join('') + '<figure></figure>'.repeat(Math.max(0,3-n.thumbs.length));
+    return `<article class="card ${i===S.sel?'sel':''} ${b?'done':''} ${parentOf[id]?'kid':''}" data-i="${i}">
+      <div class="crops"><figure class="big"><img loading="lazy" src="${esc(n.img)}" alt="${esc(id)}"><figcaption>${esc(n.imgCam.slice(-2))} ${mmss(n.imgT)}</figcaption></figure><div class="thumbs">${th}</div></div>
+      <div class="meta"><b>${esc(id)}</b> · 出场 ${mmss(n.durS)} · 首次 ${mmss(n.firstS)}</div>
+      <div class="status">${status}</div><div class="acts">${acts}</div></article>`;
+  }).join('');
+}
+function matches(q){
+  q = q.trim(); if(!q) return students;
+  return students.filter(s=>s.name.includes(q)||s.no.includes(q));
+}
+function filterRoster(){
+  const m = new Set(matches($('#find').value).map(s=>s.no));
+  document.querySelectorAll('.stu').forEach(b=>b.classList.toggle('dim',!m.has(b.dataset.no)));
+}
+function nextOpen(ids, from){
+  for(let k=1;k<=ids.length;k++){ const j=(from+k)%ids.length; if(!S.binds[ids[j]]) return j; }
+  return from;
+}
+function act(i,a,no){
+  let ids = shown(); const id = ids[i]; if(!id) return;
+  const b = S.binds[id];
+  if(a==='undo'){
+    if(b) delete S.binds[id];
+    else if(parentOf[id]){ const p=parentOf[id]; delete S.binds[p]; ids=shown(); S.sel=Math.max(0,ids.indexOf(p)); persist('bindings'); return renderBind(); }
+    S.sel=i;
+  }
+  else if(a==='bind'){ S.binds[id]={no}; S.sel=nextOpen(shown(), i); }
+  else if(a==='none'){ S.binds[id]={none:1}; S.sel=nextOpen(shown(), i); }
+  else if(a==='mix'){ if(!N[id].kids) return; S.binds[id]={mix:1}; S.sel=i; }
+  persist('bindings');
+  renderBind();
+  const el = document.querySelector(`.card[data-i="${S.sel}"]`); if(el) el.scrollIntoView({block:'nearest'});
+}
+$('#roster').addEventListener('click',e=>{ const b=e.target.closest('.stu'); if(b){ act(S.sel,'bind',b.dataset.no); $('#find').value=''; filterRoster(); } });
+$('#cards').addEventListener('click',e=>{
+  const card=e.target.closest('.card'); if(!card) return;
+  const i=+card.dataset.i, b=e.target.closest('button');
+  if(b){ if(!b.disabled) act(i,b.dataset.a); } else { S.sel=i; renderBind(); }
+});
+$('#find').addEventListener('input',filterRoster);
+$('#find').addEventListener('keydown',e=>{
+  if(e.key!=='Enter'||e.isComposing) return;
+  e.preventDefault();
+  const m = matches(e.target.value);
+  if(m.length===1){ act(S.sel,'bind',m[0].no); e.target.value=''; filterRoster(); }
+});
+function bindingsDoc(){
+  return {lesson:D.lesson, key:CK, savedAt:new Date().toISOString(), state:{binds:S.binds},
+    bindings:shown().map(id=>{ const b=S.binds[id]||{}, s=b.no&&stuOf(b.no);
+      return {cardId:id, durS:N[id].durS, studentNo:b.no||null, name:s?s.name:null, status:b.no?'bound':(b.none?'not_student':'open')}; })};
+}
+function download(name, obj){
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(new Blob([JSON.stringify(obj,null,1)],{type:'application/json'}));
+  a.download=name; a.click(); setTimeout(()=>URL.revokeObjectURL(a.href),1000);
+}
+$('#bexp').addEventListener('click',()=>download(`bindings_${D.lesson.short||LID}.json`, bindingsDoc()));
+
+/* ---------- rating ---------- */
+const vid=$('#vid'), cv=$('#cv');
+let slow=false, paused=false;
+function list(){ return S.filter==='all' ? A : A.filter(a=>a.type===S.filter); }
+function rOf(a){ return S.R[a.id] || (S.R[a.id]={}); }
+function renderFilter(){
+  const cnt={}; A.forEach(a=>cnt[a.type]=(cnt[a.type]||0)+1);
+  const keys = Object.keys(cnt);
+  $('#filter').innerHTML = [['all',`全部 ${A.length}`],...keys.map(k=>[k,`${TYPES[k]||k} ${cnt[k]}`])]
+    .map(([k,t])=>`<button data-f="${k}" class="${S.filter===k?'on':''}">${esc(t)}</button>`).join('');
+  const done = A.filter(a=>S.R[a.id]&&S.R[a.id].type).length;
+  $('#n-rate').textContent = A.length ? `${done}/${A.length}` : '';
+}
+function drawBox(){
+  const a = list()[S.cur]; const ctx = cv.getContext('2d');
+  const w = cv.clientWidth, h = cv.clientHeight, dpr = devicePixelRatio||1;
+  if(cv.width!==Math.round(w*dpr)||cv.height!==Math.round(h*dpr)){ cv.width=Math.round(w*dpr); cv.height=Math.round(h*dpr); }
+  ctx.setTransform(dpr,0,0,dpr,0,0); ctx.clearRect(0,0,w,h);
+  if(!a || !a.clip || !vid.videoWidth) return;
+  const s = Math.min(w/vid.videoWidth, h/vid.videoHeight), vw=vid.videoWidth*s, vh=vid.videoHeight*s, ox=(w-vw)/2, oy=(h-vh)/2;
+  const t = a.clipT0 + vid.currentTime;
+  let best=null, bd=0.25;
+  for(const b of a.box){ const d=Math.abs(b[0]-t); if(d<bd){ bd=d; best=b; } }
+  if(best){
+    ctx.strokeStyle='#ff7a1a'; ctx.lineWidth=3;
+    ctx.strokeRect(ox+best[1]*vw, oy+best[2]*vh, (best[3]-best[1])*vw, (best[4]-best[2])*vh);
+  }
+  const ph = $('#tl .ph'); if(ph && a.clipDur) ph.style.left = `calc(${Math.min(100,vid.currentTime/a.clipDur*100)}% - 1px)`;
+}
+function loop(){ drawBox(); requestAnimationFrame(loop); }
+requestAnimationFrame(loop);
+function renderRate(){
+  renderFilter();
+  const L = list();
+  if(!L.length){ $('#q1').innerHTML='<div class="empty">没有动作</div>'; $('#q2').hidden=true; $('#pos').textContent=''; vid.removeAttribute('src'); $('#tl').innerHTML=''; return; }
+  S.cur = Math.min(S.cur, L.length-1);
+  const a = L[S.cur], r = rOf(a);
+  const src = a.clip || '';
+  if(vid.getAttribute('src')!==src){
+    if(src){ vid.src=src; vid.playbackRate=slow?0.5:1; if(!paused) vid.play().catch(()=>{}); } else vid.removeAttribute('src');
+  }
+  $('#novid').hidden = !!a.clip; vid.hidden = !a.clip;
+  const T0=a.clipT0, dur=a.clipDur||1, pct=x=>Math.max(0,Math.min(100,(x-T0)/dur*100));
+  $('#tl').innerHTML = a.phases.filter(p=>p.s!=null&&p.e!=null).map(p=>`<span class="${p.name==='release'?'rel':''}" style="left:${pct(p.s)}%;width:${Math.max(0.5,pct(p.e)-pct(p.s))}%">${esc(p.label)}</span>`).join('')+'<i class="ph"></i>';
+  $('#vmeta').textContent = `${mmss(a.startS)}`;
+  $('#play').innerHTML = (paused ? '▶ 播放' : '❚❚ 暂停')+'<kbd>空格</kbd>'; $('#slow').classList.toggle('on',slow);
+  const t = r.type;
+  $('#q1').innerHTML = `<h3>动作类型：${esc(TYPES[a.type]||a.type)}</h3>
+    <div class="row"><button data-t="ok" class="${t==='ok'?'on':''}">对<kbd>Y</kbd></button><button data-t="none" class="bad ${t==='none'?'on':''}">不是动作<kbd>N</kbd></button></div>
+    <div class="row"><span class="lab">实际是</span>${TK.map((k,i)=>k===a.type?'':`<button data-t="${k}" class="bad ${t===k?'on':''}">${esc(TYPES[k])}<kbd>${i+1}</kbd></button>`).join('')}</div>`;
+  const q2 = $('#q2');
+  q2.hidden = t!=='ok' || !a.rules;
+  if(t==='ok' && a.rules){
+    if(!a.cues.length){
+      q2.innerHTML = `<h3>没有触发提示${a.anglePhases?'':'<span class="tag gray" style="margin-left:8px">无角度</span>'}，应该提示吗</h3>
+        <div class="row"><button data-need="no" class="${r.need==='no'?'on':''}">不需要</button><button data-need="yes" class="bad ${r.need==='yes'?'on':''}">需要</button></div>`;
+    } else {
+      r.cues = r.cues || {};
+      q2.innerHTML = `<h3>提示语恰当吗</h3>` + a.cues.map((c,i)=>{
+        const v = r.cues[i]||{};
+        return `<div class="cue"><div class="hd"><span class="tag ${c.kind}">${KIND[c.kind]||c.kind}</span>${esc(c.phaseLabel)} · ${esc(c.label||c.checkpoint)}</div>
+          <div class="txt">“${esc(c.text)}”</div>
+          <div class="row"><button data-c="${i}" data-ok="1" class="${v.ok===1?'on':''}">恰当</button><button data-c="${i}" data-ok="0" class="bad ${v.ok===0?'on':''}">不恰当</button>
+          ${v.ok===0?WHY.map(w=>`<button data-c="${i}" data-why="${w}" class="${(v.why||[]).includes(w)?'on':''}">${w}</button>`).join(''):''}</div></div>`;
+      }).join('');
+    }
+  }
+  $('#pos').textContent = `${S.cur+1} / ${L.length}`;
+}
+function go(d){ const L=list(); const j=S.cur+d; if(j>=0&&j<L.length){ S.cur=j; persist('ratings'); renderRate(); } }
+function setType(t){
+  const a=list()[S.cur]; if(!a) return; const r=rOf(a);
+  r.type = (t===a.type) ? 'ok' : t;
+  if(r.type!=='ok'){ delete r.need; delete r.cues; }
+  persist('ratings'); renderRate();
+  if(r.type!=='ok'||!a.rules) setTimeout(()=>go(1),350);
+}
+document.querySelector('#rate').addEventListener('click',e=>{
+  const b=e.target.closest('button'); if(!b) return;
+  const a=list()[S.cur];
+  if(b.dataset.f){ S.filter=b.dataset.f; S.cur=0; persist('ratings'); return renderRate(); }
+  if(!a) return;
+  const r=rOf(a);
+  if(b.dataset.t) return setType(b.dataset.t);
+  if(b.dataset.need){ r.need=b.dataset.need; persist('ratings'); renderRate(); return setTimeout(()=>go(1),350); }
+  if(b.dataset.c!==undefined){
+    r.cues=r.cues||{}; const v=r.cues[b.dataset.c]||(r.cues[b.dataset.c]={});
+    if(b.dataset.ok!==undefined){ v.ok=+b.dataset.ok; if(v.ok) delete v.why; }
+    if(b.dataset.why){ v.why=v.why||[]; const k=v.why.indexOf(b.dataset.why); k<0?v.why.push(b.dataset.why):v.why.splice(k,1); }
+    persist('ratings'); renderRate();
+    if(a.cues.every((c,i)=>r.cues[i]&&r.cues[i].ok===1)) setTimeout(()=>go(1),350);
+    return;
+  }
+  if(b.id==='prev') go(-1);
+  if(b.id==='next') go(1);
+  if(b.id==='play') togglePlay();
+  if(b.id==='slow'){ slow=!slow; vid.playbackRate=slow?0.5:1; renderRate(); }
+  if(b.id==='rexp') download(`ratings_${D.lesson.short||LID}.json`, ratingsDoc());
+});
+$('#tl').addEventListener('click',e=>{
+  const a=list()[S.cur]; if(!a||!a.clip) return;
+  const r=$('#tl').getBoundingClientRect(); vid.currentTime = (e.clientX-r.left)/r.width*(a.clipDur||vid.duration||0);
+});
+function togglePlay(){ paused=!paused; if(paused) vid.pause(); else vid.play().catch(()=>{}); renderRate(); }
+function ratingsDoc(){
+  return {lesson:D.lesson, key:AK, savedAt:new Date().toISOString(), state:{R:S.R},
+    ratings:A.filter(x=>S.R[x.id]&&S.R[x.id].type).map(x=>{ const rr=S.R[x.id];
+      return {actionId:x.id, algoType:x.type, startS:x.startS, verdict:rr.type, needCue:rr.need||null,
+        cues:rr.type==='ok'?x.cues.map((c,i)=>({checkpoint:c.checkpoint, kind:c.kind, text:c.text, value:c.value,
+          ok:((rr.cues||{})[i]||{}).ok ?? null, why:((rr.cues||{})[i]||{}).why||[]})):[]}; })};
+}
+
+/* ---------- tabs, keys, start ---------- */
+function view(){ return (location.hash||'#bind').slice(1)==='rate'?'rate':'bind'; }
+function route(){
+  const v = view();
+  ['bind','rate'].forEach(k=>{ $('#'+k).hidden = k!==v; $('#t-'+k).setAttribute('aria-selected',String(k===v)); });
+  if(v==='rate'){ renderBind(); renderRate(); if(!paused) vid.play().catch(()=>{}); } else { vid.pause(); renderRate(); renderBind(); }
+}
+document.addEventListener('keydown',e=>{
+  if(e.metaKey||e.ctrlKey||e.altKey||e.isComposing) return;
+  const k = e.key, inFind = e.target.id==='find';
+  if(e.target.matches('input')&&!(inFind&&!e.target.value&&(k==='ArrowLeft'||k==='ArrowRight'))) return;
+  if(view()==='bind'){
+    const n = shown().length;
+    if(k==='ArrowRight'){ S.sel=Math.min(n-1,S.sel+1); renderBind(); e.preventDefault(); }
+    else if(k==='ArrowLeft'){ S.sel=Math.max(0,S.sel-1); renderBind(); e.preventDefault(); }
+    else if(k==='x'||k==='X') act(S.sel,'none');
+    else if(k==='m'||k==='M') act(S.sel,'mix');
+    else if(k==='u'||k==='U') act(S.sel,'undo');
+    else return;
+    const el=document.querySelector(`.card[data-i="${S.sel}"]`); if(el) el.scrollIntoView({block:'nearest'});
+  } else {
+    if(k==='y'||k==='Y') setType('ok');
+    else if(k==='n'||k==='N') setType('none');
+    else if(/^[1-7]$/.test(k)&&TK[+k-1]) setType(TK[+k-1]);
+    else if(k==='ArrowRight') go(1);
+    else if(k==='ArrowLeft') go(-1);
+    else if(k===' '){ e.preventDefault(); togglePlay(); }
+  }
+});
+async function start(){
+  const local = store.get(LKEY);
+  if(local){
+    if(local.ck===CK){ S.binds = local.binds||{}; S.sel = local.sel||0; }
+    if(local.ak===AK){ S.R = local.R||{}; S.cur = local.cur||0; }
+    if(local.filter) S.filter = local.filter;
+  }
+  students = (window.REVIEW_ROSTER && window.REVIEW_ROSTER.students) || (store.get(RKEY)||{}).students || [];
+  if(SERVED){
+    try{
+      const st = await api(`/api/state/${encodeURIComponent(DIR)}`);
+      if(st.bindings&&st.bindings.state&&st.bindings.key===CK) S.binds = st.bindings.state.binds||{};
+      if(st.ratings&&st.ratings.state&&st.ratings.key===AK) S.R = st.ratings.state.R||{};
+      if(st.roster&&st.roster.students&&st.roster.students.length) students = st.roster.students;
+      note('已连接，自动保存');
+    }catch(e){ note('读取服务器上的进度失败：'+e.message, true); }
+  } else note(local?'保存在本浏览器，完成后点“导出”':'');
+  addEventListener('hashchange',route);
+  route();
+}
+start();
+}
+</script>
+</body>
+</html>

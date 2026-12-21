@@ -1,0 +1,191 @@
+"""Re-run the live action path offline on poses saved by diag_identity --save-poses.
+
+Same code as ``LiveEngine._finalize_loop``: the saved frames are pushed, in time
+order, into ``TimestampRingBuffer`` rings of the live capacity; every ``round_ms``
+of recording time one finalize round runs on snapshots of the rings:
+``detect_live_actions`` (cam_03 poses, cam_04 ball ring — empty for recordings
+without cam_04, so the shooting ball gate is skipped as live does without ball
+data), the post-delay wait, ``is_new_action``, ``angles_for_window`` (all pose
+cameras, this class's calibration) and ``build_action_event``.
+
+Differences from live, all deliberate:
+- rounds come every ``round_ms`` of recording time (live: after each round's own
+  run time, ≥ 0.35 s of wall time) — results are the same except at round edges;
+- frames are those diag processed (every ``stride``-th frame of every camera), not
+  whatever the live GPU kept up with;
+- no ball: a recording without cam_04 gives made = null and no ball gate.
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from bisect import bisect_left
+from pathlib import Path
+from typing import Any, Callable
+
+from src.review.store import read_poses
+from src.streaming.clock import CAMS, normalize_offsets
+from src.streaming.events import build_action_event
+from src.streaming.fast_path import TimestampRingBuffer
+from src.streaming.live_action import ActionDetectCache, detect_live_actions, is_new_action
+from src.streaming.live_angles import angles_for_window
+
+
+def finalize_settings(cfg: dict[str, Any]) -> dict[str, Any]:
+    """The live engine's finalize / ring settings, read the way LiveEngine reads them."""
+    fin = cfg.get("finalize") or {}
+    win = fin.get("detect_window_ms")
+    out = {
+        "post_delay_ms": float(fin.get("post_delay_ms") or 400.0),
+        "min_repeat_gap_ms": float(fin.get("min_repeat_gap_ms") or 1600.0),
+        "detect_window_ms": 15_000.0 if win is None else float(win),
+        "detect_min_items": int(fin.get("detect_min_items") or 150),
+        "pre_ms": None, "post_ms": None,
+        "capacity_ms": float((cfg.get("ring") or {}).get("capacity_ms") or 60_000.0),
+    }
+    if fin.get("window_by_ms"):
+        out["pre_ms"] = float(fin.get("pose_pre_ms") or 1800.0)
+        out["post_ms"] = float(fin.get("pose_post_ms") or 900.0)
+    return out
+
+
+def replay_actions(
+    poses_path: Path,
+    *,
+    session_id: str,
+    calib_dir: Path | None,
+    offsets_ms: dict[str, float] | None = None,
+    cfg: dict[str, Any] | None = None,
+    round_ms: float = 600.0,
+    progress: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """Returns {events: [action events], boxes: {cam_03 frame boxes by time}, settings}.
+
+    Each event is the live ``action_finalized`` message plus ``replay`` metadata
+    (emit time, track ids of the actor on cam_03 during the action).
+    """
+    if cfg is None:
+        from src.streaming.live_config import load_live_config
+
+        cfg = load_live_config()
+    st = finalize_settings(cfg)
+    offs = normalize_offsets(offsets_ms or {})
+    rings = {c: TimestampRingBuffer(capacity_ms=st["capacity_ms"]) for c in CAMS}
+    pose_ring, ball_ring = rings["cam_03"], rings["cam_04"]
+    cache = ActionDetectCache()
+    emitted: list[dict[str, Any]] = []
+    events: list[dict[str, Any]] = []
+    # cam_03 actor boxes for the clips: t → [(student_id, track_id, bbox)]
+    boxes: list[tuple[float, list[tuple[str | None, int | None, list[float]]]]] = []
+    next_round = None
+    rounds = 0
+    t_wall = time.time()
+    last_note = t_wall
+
+    def run_round() -> None:
+        nonlocal rounds
+        rounds += 1
+        if len(pose_ring) < 20:
+            return
+        pose_items = pose_ring.snapshot()
+        ball_items = ball_ring.snapshot()
+        try:
+            cands = detect_live_actions(
+                pose_items, ball_items, cache=cache, window_ms=st["detect_window_ms"] or None,
+                min_items=st["detect_min_items"], pre_ms=st["pre_ms"], post_ms=st["post_ms"],
+            )
+        except Exception as exc:  # live logs and carries on
+            if progress:
+                progress(f"detect: {type(exc).__name__}: {exc}")
+            return
+        now_ms = pose_items[-1].timestamp_ms if pose_items else None
+        for cand in cands:
+            end_ms = cand.get("end_ms")
+            if now_ms is not None and end_ms is not None and now_ms < float(end_ms) + st["post_delay_ms"]:
+                continue
+            if not is_new_action(cand, emitted, min_gap_ms=st["min_repeat_gap_ms"]):
+                continue
+            start, end = cand.get("start_ms"), cand.get("end_ms")
+            angles: list[dict[str, Any]] = []
+            if start is not None and end is not None:
+                try:
+                    angles = angles_for_window(rings, float(start), float(end), student_id=cand.get("student_id"),
+                                               calib_dir=calib_dir, shooting_hand=cand.get("shooting_hand"))
+                except Exception as exc:
+                    if progress:
+                        progress(f"angles: {type(exc).__name__}: {exc}")
+                    angles = []
+            seq = len(events) + 1
+            msg = build_action_event(
+                session_id=session_id, student_id=cand.get("student_id"), action_type=cand.get("action_type"),
+                start_ms=start, end_ms=end, release_ms=cand.get("release_ms"), made=cand.get("made"),
+                phases=cand.get("phases"), angles=angles, identity=cand.get("identity"),
+                global_id=cand.get("global_id"), confidence=cand.get("confidence"),
+                extra={"source": "review_replay"}, action_id=f"{session_id[:8]}-{seq:05d}",
+            )
+            msg["replay"] = {
+                "emit_ms": now_ms,
+                "detector": (cand.get("metadata") or {}).get("detector"),
+                "shooting_hand": cand.get("shooting_hand"),
+                "classify": _small((cand.get("metadata") or {}).get("action_classify")),
+            }
+            emitted.append(cand)
+            events.append(msg)
+
+    for fr in read_poses(Path(poses_path)):
+        cam = fr["cam"]
+        if cam not in rings:
+            continue
+        t_ms = fr["t"] * 1000.0 - offs.get(cam, 0.0)  # local → common (anchor cam_03) clock
+        persons = fr["persons"]
+        rings[cam].push(t_ms, fr["frame"], {"camera_id": cam, "persons": persons})
+        if cam != "cam_03":
+            continue
+        boxes.append((t_ms, [(p.get("student_id"), p.get("track_id"), p.get("bbox")) for p in persons]))
+        if next_round is None:
+            next_round = t_ms + round_ms
+        elif t_ms >= next_round:
+            run_round()
+            next_round = t_ms + round_ms
+        if progress and time.time() - last_note > 30:
+            last_note = time.time()
+            progress(f"复现到 {t_ms / 60000.0:.1f} 分钟，已出 {len(events)} 个动作")
+    return {"events": events, "boxes": boxes, "settings": {**st, "round_ms": round_ms, "rounds": rounds,
+                                                            "offsets_ms": offs,
+                                                            "calib_dir": str(calib_dir) if calib_dir else None,
+                                                            "seconds": round(time.time() - t_wall, 1)}}
+
+
+def _small(meta: Any) -> Any:
+    """Classifier metadata without large arrays (it goes into actions.jsonl)."""
+    if not isinstance(meta, dict):
+        return None
+    out = {}
+    for k, v in meta.items():
+        if isinstance(v, (str, int, float, bool)) or v is None:
+            out[k] = v
+    return out
+
+
+def actor_track(boxes: list[tuple[float, list]], student_id: str | None, t0_ms: float, t1_ms: float,
+                times: list[float] | None = None) -> list[dict[str, Any]]:
+    """The actor's cam_03 boxes in [t0, t1]: by student id, as live attributes the action.
+
+    ``times`` = [t for t, _ in boxes] (pass it when calling many times)."""
+    times = times if times is not None else [t for t, _ in boxes]
+    out = []
+    for i in range(bisect_left(times, t0_ms), len(boxes)):
+        t, persons = boxes[i]
+        if t > t1_ms:
+            break
+        hit = next((p for p in persons if student_id and p[0] == student_id), None)
+        if hit is not None and hit[2]:
+            out.append({"t": t, "track": hit[1], "bbox": hit[2]})
+    return out
+
+
+def write_events(path: Path, events: list[dict[str, Any]]) -> None:
+    with Path(path).open("w", encoding="utf-8") as f:
+        for e in events:
+            f.write(json.dumps(e, ensure_ascii=False) + "\n")
