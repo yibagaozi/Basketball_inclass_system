@@ -6,6 +6,7 @@
   python scripts/review.py build --diag full1_909104f8 [--calib-dir auto] [--roster 名单.xlsx]
   python scripts/review.py serve            # 浏览器打开 http://127.0.0.1:8770/ ，边做边自动保存
   python scripts/review.py collect          # 汇总各节课的绑定与判定 → data/outputs/review/_summary/
+  python scripts/review.py add-staff --diag full1_909104f8 --card P07   # 把页面上教师的卡片加进注册库，标为教师
 
 build 只用 CPU：从保存的姿态离线复现直播的动作识别（同一套代码），按边缘端 checkpoints.yaml
 重算提示语，每类动作最多抽 --per-type 个，从 cam_03 录像截片段；把每条轨迹按 ≤3 秒切的小段
@@ -87,6 +88,15 @@ def cmd_collect(args: argparse.Namespace) -> None:
     print(f"[review] → {review_root() / '_summary'}", flush=True)
 
 
+def cmd_add_staff(args: argparse.Namespace) -> None:
+    from src.review.staff import add_staff_from_cards
+
+    if args.samples < 1:
+        sys.exit("--samples 至少为 1")
+    add_staff_from_cards(args.diag, args.card, name=args.name, gallery=args.gallery, samples=args.samples,
+                         log=lambda m: print(f"[review] {m}", flush=True))
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -121,6 +131,13 @@ def main() -> None:
     s.set_defaults(func=cmd_serve)
     c = sub.add_parser("collect", help="汇总各节课的绑定与判定")
     c.set_defaults(func=cmd_collect)
+    a = sub.add_parser("add-staff", help="把复核页上教师的人物卡片加进注册库（staff_NN），标为教师")
+    a.add_argument("--diag", required=True, help="这张复核页用的诊断名")
+    a.add_argument("--card", nargs="+", required=True, help="教师的卡片编号（页面上每张卡片的粗体编号，如 P07），可多张")
+    a.add_argument("--name", default=None, help="复核页目录名（默认 日期_课程前8位）")
+    a.add_argument("--gallery", default=None, help="加到哪个注册库（默认这次诊断用的注册库）")
+    a.add_argument("--samples", type=int, default=40, help="取多少个样本（默认 40，约一半来自 cam_03）")
+    a.set_defaults(func=cmd_add_staff)
     args = ap.parse_args()
     args.func(args)
 

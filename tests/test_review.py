@@ -498,6 +498,58 @@ def test_build_skips_the_teacher(review_data):
         B.build("s1_909104f8", calib="none", per_type=3, skip_cards=True, log=quiet)
 
 
+def test_pick_pieces_prefers_the_enrollment_camera():
+    from src.review.staff import pick_pieces
+
+    own = [{"cam": "cam_03", "t0": float(i), "t1": i + 1.0} for i in range(3)]
+    other = [{"cam": "cam_01", "t0": float(i), "t1": i + 1.0} for i in range(10)]
+    got = pick_pieces(own + other, 4)
+    assert len(got) == 4 and sum(p["cam"] == "cam_03" for p in got) == 2
+    assert len(pick_pieces(other, 3)) == 3 and len(pick_pieces(own, 2)) == 2  # one camera only
+    assert len(pick_pieces(own + other, 20)) == 13
+    assert pick_pieces(own + other, 4) == sorted(got, key=lambda r: (r["t0"], r["cam"]))
+
+
+def test_add_staff_from_a_card(review_data, monkeypatch):
+    import tests.test_diag_identity as T
+    import src.identity.enrollment as E
+    from src.identity.enrollment import read_staff_ids
+    from src.review.staff import add_staff_from_cards
+
+    data, B = review_data
+    monkeypatch.setattr(E, "create_face_embedder", lambda *a, **k: T._NoFace())
+    monkeypatch.setattr(E, "create_body_embedder", lambda *a, **k: T._ColorBody())
+    quiet = lambda m: None
+    out = B.build("s1_909104f8", calib="none", skip_actions=True, log=quiet)
+    cards = json.loads((out / "cards.json").read_text(encoding="utf-8"))
+    blue = next(c for c in cards["cards"]
+                if {cards["pieces"][i]["sid"] for i in cards["nodes"][c]["pieces"]} == {"stu_00"})
+    g = data / "enrollment" / "lesson1"
+    for sid in ("stu_00", "stu_01"):
+        (g / sid).mkdir(parents=True)
+    live = data / "outputs" / "live" / "lesson1"
+    live.mkdir(parents=True)
+    (live / "enrollment.json").write_text(json.dumps({"student_ids": ["stu_00", "stu_01"]}), encoding="utf-8")
+    with pytest.raises(SystemExit):  # run.json names no gallery
+        add_staff_from_cards("s1_909104f8", [blue], log=quiet)
+    with pytest.raises(SystemExit):
+        add_staff_from_cards("s1_909104f8", ["P99"], gallery="lesson1", log=quiet)
+
+    new = add_staff_from_cards("s1_909104f8", [blue], gallery="lesson1", samples=6, log=quiet)
+    assert new == "staff_01" and read_staff_ids(g) == {"staff_01"}
+    bodies = [np.load(f) for f in sorted((g / new).glob("body_*.npy"))]
+    assert len(bodies) == 6 and len(list((g / new).glob("color_*.npy"))) == 6
+    assert not list((g / new).glob("face_*.npy"))
+    assert all(b[0] > 2 * b[2] for b in bodies)  # every crop is the blue person, read at the right frame
+    meta = json.loads((g / new / "meta.json").read_text())
+    assert meta["enroll_mode"] == "review_card" and meta["cards"] == [blue] and meta["n_samples"] == 6
+    assert (live / "enroll_preview" / "staff_01.jpg").is_file() and (out / "staff_01_samples.jpg").is_file()
+    doc = json.loads((live / "enrollment.json").read_text(encoding="utf-8"))
+    assert doc["student_ids"] == ["stu_00", "stu_01", "staff_01"] and doc["staff_ids"] == ["staff_01"]
+    assert add_staff_from_cards("s1_909104f8", [blue], gallery="lesson1", samples=2, log=quiet) == "staff_02"
+    assert read_staff_ids(g) == {"staff_01", "staff_02"}
+
+
 def test_review_cli_roster_and_rebuild_keeps_clips(review_data, tmp_path, monkeypatch, capsys):
     data, B = review_data
     import importlib.util

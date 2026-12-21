@@ -54,6 +54,14 @@ def write_staff_ids(gallery_root: Path, ids) -> Path:
     return p
 
 
+def staff_enrollment_doc(doc: dict, gallery_root: Path, staff) -> dict:
+    """enrollment.json for the edge binding page: ``staff_ids`` marks the staff, who are
+    listed in ``student_ids`` too (the page shows everyone enrolled)."""
+    ids = list(doc.get("student_ids") or [])
+    ids += [s for s in sorted(staff) if s not in ids and (Path(gallery_root) / s).is_dir()]
+    return {**doc, "student_ids": ids, "staff_ids": sorted(staff)}
+
+
 class EnrollmentGallery:
     """Per-session gallery (npy samples on disk).
 

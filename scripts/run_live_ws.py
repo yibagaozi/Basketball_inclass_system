@@ -60,11 +60,10 @@ def _gallery_root(session_id: str) -> Path:
 
 
 def _write_enrollment_doc(session_id: str, doc: dict, staff) -> Path:
-    """enrollment.json for the edge binding page: staff_ids marks the teacher, who is listed too."""
-    ids = list(doc.get("student_ids") or [])
-    root = _gallery_root(session_id)
-    ids += [s for s in sorted(staff) if s not in ids and (root / s).is_dir()]
-    doc = {**doc, "student_ids": ids, "staff_ids": sorted(staff)}
+    """enrollment.json for the edge binding page, with the staff marked (staff_ids)."""
+    from src.identity.enrollment import staff_enrollment_doc
+
+    doc = staff_enrollment_doc(doc, _gallery_root(session_id), staff)
     meta = _live_dir(session_id) / "enrollment.json"
     meta.write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8")
     return meta
