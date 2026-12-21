@@ -186,3 +186,60 @@ def test_gallery_edit_staff_commands(tmp_path, monkeypatch, capsys):
     assert not (g / STAFF_FILE).exists()
     backups = list((data / "enrollment_backup").iterdir())
     assert backups and all((b / "enrollment").is_dir() for b in backups)
+
+
+def _teacher_entry(root: Path, rng, body, color, n=8) -> None:
+    from tests.test_tracker_equivalence import _color, _unit
+
+    d = root / "staff_01"
+    d.mkdir(parents=True)
+    for k in range(n):
+        np.save(d / f"body_{k:03d}.npy", _unit(rng, base=body, noise=0.04))
+        np.save(d / f"color_{k:03d}.npy", _color(rng, color))
+    write_staff_ids(root, ["staff_01"])
+
+
+def test_the_teacher_changes_no_student_decision(tmp_path, monkeypatch):
+    """Enrolling the teacher only ever turns a match into the teacher, and only a clear one."""
+    import src.identity.tracker as trk
+    from src.identity.enrollment import EnrollmentGallery
+    from tests.test_tracker_equivalence import _color, _make_gallery, _query, _unit
+
+    rng = np.random.default_rng(11)
+    g, protos = _make_gallery(tmp_path, monkeypatch, rng, n=12, name="lesson")
+    queries = [_query(rng, protos) for _ in range(400)]
+    before = [trk.FaceBodyTracker(gallery=EnrollmentGallery("lesson"))._match_gallery(*q) for q in queries]
+
+    tb, tc = _unit(rng), _color(rng)
+    _teacher_entry(g.root, rng, tb, tc)
+    t = trk.FaceBodyTracker(gallery=EnrollmentGallery("lesson"))
+    assert "staff_01" not in t._ensure_color_prior().prototypes  # clothing weights: students only
+    after = [t._match_gallery(*q) for q in queries]
+    assert all(a == b or a[0] == "staff_01" for a, b in zip(after, before))
+    teacher_q = [(None, _unit(rng, base=tb, noise=0.07), 0.0, _color(rng, tc)) for _ in range(100)]
+    got = [t._match_gallery(*q) for q in teacher_q]
+    assert sum(r[0] == "staff_01" for r in got) >= 80
+    assert all(r[4] <= 0.45 and r[3] in ("high", "medium") for r in got + after if r[0] == "staff_01")
+
+    cfg = {**trk._identity_cfg(), "staff_margin": 2.0}  # a teacher never clear enough: nothing changes
+    monkeypatch.setattr(trk, "_identity_cfg", lambda: cfg)
+    t2 = trk.FaceBodyTracker(gallery=EnrollmentGallery("lesson"))
+    assert [t2._match_gallery(*q) for q in queries] == before
+    assert not any(t2._match_gallery(*q)[0] == "staff_01" for q in teacher_q)
+
+
+def test_a_teacher_entry_like_a_student_takes_nobody_from_them(tmp_path, monkeypatch):
+    """A teacher entry that looks like stu_03 (wrong samples) must not take stu_03's place."""
+    import src.identity.tracker as trk
+    from src.identity.enrollment import EnrollmentGallery
+    from tests.test_tracker_equivalence import _make_gallery, _query
+
+    rng = np.random.default_rng(5)
+    g, protos = _make_gallery(tmp_path, monkeypatch, rng, n=10, name="lesson")
+    fb, bb, cb = protos["stu_03"]
+    queries = [_query(rng, {"stu_03": protos["stu_03"]}) for _ in range(150)]
+    before = [trk.FaceBodyTracker(gallery=EnrollmentGallery("lesson"))._match_gallery(*q) for q in queries]
+    _teacher_entry(g.root, rng, bb, cb)
+    after = [trk.FaceBodyTracker(gallery=EnrollmentGallery("lesson"))._match_gallery(*q) for q in queries]
+    assert sum(a[0] == "stu_03" for a in after) >= sum(b[0] == "stu_03" for b in before) - 5
+    assert all(a == b or a[0] == "staff_01" for a, b in zip(after, before))

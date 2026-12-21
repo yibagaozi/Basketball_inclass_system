@@ -136,7 +136,8 @@ def main() -> None:
     a.add_argument("--card", nargs="+", required=True, help="教师的卡片编号（页面上每张卡片的粗体编号，如 P07），可多张")
     a.add_argument("--name", default=None, help="复核页目录名（默认 日期_课程前8位）")
     a.add_argument("--gallery", default=None, help="加到哪个注册库（默认这次诊断用的注册库）")
-    a.add_argument("--samples", type=int, default=40, help="取多少个样本（默认 40，约一半来自 cam_03）")
+    a.add_argument("--samples", type=int, default=8,
+                   help="取多少个样本（默认 8，和学生注册时一样多；只取 cam_03，不够才用其他机位）")
     a.set_defaults(func=cmd_add_staff)
     args = ap.parse_args()
     args.func(args)

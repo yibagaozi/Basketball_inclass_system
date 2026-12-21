@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import math
 import shutil
 import sys
 import threading
@@ -498,16 +499,47 @@ def test_build_skips_the_teacher(review_data):
         B.build("s1_909104f8", calib="none", per_type=3, skip_cards=True, log=quiet)
 
 
-def test_pick_pieces_prefers_the_enrollment_camera():
-    from src.review.staff import pick_pieces
+def test_pick_frames_takes_the_enrollment_camera_first():
+    from src.review.staff import pick_frames
 
-    own = [{"cam": "cam_03", "t0": float(i), "t1": i + 1.0} for i in range(3)]
-    other = [{"cam": "cam_01", "t0": float(i), "t1": i + 1.0} for i in range(10)]
-    got = pick_pieces(own + other, 4)
-    assert len(got) == 4 and sum(p["cam"] == "cam_03" for p in got) == 2
-    assert len(pick_pieces(other, 3)) == 3 and len(pick_pieces(own, 2)) == 2  # one camera only
-    assert len(pick_pieces(own + other, 20)) == 13
-    assert pick_pieces(own + other, 4) == sorted(got, key=lambda r: (r["t0"], r["cam"]))
+    own = [{"cam": "cam_03", "t": float(i)} for i in range(3)]
+    other = [{"cam": "cam_01", "t": i + 0.5} for i in range(10)]
+    got = pick_frames(own + other, 4)
+    assert len(got) == 4 and sum(p["cam"] == "cam_03" for p in got) == 3
+    assert [p["cam"] for p in pick_frames(own + other, 2)] == ["cam_03", "cam_03"]
+    assert len(pick_frames(other, 3)) == 3 and len(pick_frames(own + other, 20)) == 13
+    assert got == sorted(got, key=lambda r: (r["t"], r["cam"]))
+
+
+def test_teacher_frames_skip_crowds_and_people_unlike_the_rest(tmp_path):
+    import gzip
+
+    from src.review.staff import covered, locate, most_alike
+
+    assert covered([0, 0, 10, 10], []) == 0.0
+    assert covered([0, 0, 10, 10], [[5, 0, 20, 10], [8, 8, 9, 9]]) == pytest.approx(0.5)
+    # track 1 (the teacher) at frames 0..3; someone stands in front of it at 1 and 2
+    frames = []
+    for i in range(4):
+        persons = [{"id": 1, "b": [100, 100, 200, 400]}]
+        if i in (1, 2):
+            persons.append({"id": 2, "b": [150, 120, 260, 420]})
+        frames.append({"c": "cam_03", "t": 10.0 + i, "i": 150 + i, "p": persons})
+    poses = tmp_path / "poses.jsonl.gz"
+    with gzip.open(poses, "wt", encoding="utf-8") as f:
+        f.write("".join(json.dumps(fr) + "\n" for fr in frames))
+    piece = {"cam": "cam_03", "track_id": 1, "t0": 10.0, "t1": 13.0, "idx": 0}
+    assert [s["frame"] for s in locate(poses, [piece])] == [150]  # nearest the middle that nobody covers
+    assert locate(poses, [dict(piece, t0=11.0, t1=12.0)]) == []  # covered all along: left out
+
+    rng = np.random.default_rng(3)
+    teacher, student = rng.standard_normal(64), rng.standard_normal(64)
+    embs = [teacher + 0.3 * rng.standard_normal(64) for _ in range(7)]
+    embs[2] = student + 0.3 * rng.standard_normal(64)
+    embs[5] = student + 0.3 * rng.standard_normal(64)
+    keep = most_alike(embs, 5)
+    assert len(keep) == 5 and not {2, 5} & set(keep)
+    assert most_alike([], 3) == [] and most_alike(embs, 0) == [keep[0]] and len(most_alike(embs, 99)) == 7
 
 
 def test_add_staff_from_a_card(review_data, monkeypatch):
@@ -543,11 +575,16 @@ def test_add_staff_from_a_card(review_data, monkeypatch):
     assert all(b[0] > 2 * b[2] for b in bodies)  # every crop is the blue person, read at the right frame
     meta = json.loads((g / new / "meta.json").read_text())
     assert meta["enroll_mode"] == "review_card" and meta["cards"] == [blue] and meta["n_samples"] == 6
+    assert meta["n_read"] >= 6 and meta["n_dropped"] == meta["n_read"] - math.ceil(0.6 * meta["n_read"])
     assert (live / "enroll_preview" / "staff_01.jpg").is_file() and (out / "staff_01_samples.jpg").is_file()
     doc = json.loads((live / "enrollment.json").read_text(encoding="utf-8"))
     assert doc["student_ids"] == ["stu_00", "stu_01", "staff_01"] and doc["staff_ids"] == ["staff_01"]
     assert add_staff_from_cards("s1_909104f8", [blue], gallery="lesson1", samples=2, log=quiet) == "staff_02"
     assert read_staff_ids(g) == {"staff_01", "staff_02"}
+    build = json.loads((out / "build.json").read_text(encoding="utf-8"))
+    (out / "build.json").write_text(json.dumps({**build, "diag": "s2_909104f8"}), encoding="utf-8")
+    with pytest.raises(SystemExit, match="s2_909104f8"):  # the page now shows another run's cards
+        add_staff_from_cards("s1_909104f8", [blue], gallery="lesson1", log=quiet)
 
 
 def test_review_cli_roster_and_rebuild_keeps_clips(review_data, tmp_path, monkeypatch, capsys):

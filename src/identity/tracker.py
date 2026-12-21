@@ -33,6 +33,18 @@ def _clothing_color_weight() -> float:
     return float(_identity_cfg().get("clothing_color_weight", 0.40))
 
 
+def _gallery_staff(gallery: Any) -> frozenset[str]:
+    """The gallery's staff (``staff.json``: the teacher); empty when it has none or the
+    marker cannot be read (the staff are then matched like students, as before)."""
+    fn = getattr(gallery, "staff_ids", None)
+    if fn is None:
+        return frozenset()
+    try:
+        return frozenset(fn())
+    except (ValueError, OSError, AttributeError):
+        return frozenset()
+
+
 def _stack_rows(rows: list[np.ndarray]) -> np.ndarray | None:
     """(n, d) float32 stack, or None when sample shapes differ (use the scalar path)."""
     if not rows:
@@ -191,13 +203,29 @@ class FaceBodyTracker:
     _index: Any = field(default=None, repr=False)
     _sids: list = field(default_factory=list, repr=False)
     _sids_at: float = field(default=-1e9, repr=False)
+    _staff: frozenset = field(default_factory=frozenset, repr=False)
+    _prior_staff: frozenset | None = field(default=None, repr=False)
+
+    def _relist(self) -> None:
+        """Gallery folders and staff marker, re-read at most every _GALLERY_RELIST_SEC."""
+        now = time.monotonic()
+        if now - self._sids_at >= _GALLERY_RELIST_SEC:
+            self._sids = self.gallery.list_students()
+            self._staff = _gallery_staff(self.gallery)
+            self._sids_at = now
 
     def _ensure_color_prior(self) -> GalleryColorPrior | None:
-        """Build once: part weights that maximize inter-person clothing separation."""
-        if self._color_prior is not None:
+        """Build once (again when the staff change): part weights that maximize
+        inter-person clothing separation, over the students only — enrolling the
+        teacher leaves the students' clothing weights as they were."""
+        self._relist()
+        if self._color_prior is not None and self._prior_staff == self._staff:
             return self._color_prior
+        self._prior_staff = self._staff
         student_colors: dict[str, list] = {}
         for sid in self.gallery.list_students():
+            if sid in self._staff:
+                continue
             colors = self.gallery.load_student(sid).get("color") or []
             if colors:
                 student_colors[sid] = list(colors)
@@ -221,10 +249,7 @@ class FaceBodyTracker:
         return inter / (area_a + area_b - inter + 1e-8)
 
     def _gallery_index(self, prior: GalleryColorPrior | None) -> _GalleryIndex:
-        now = time.monotonic()
-        if now - self._sids_at >= _GALLERY_RELIST_SEC:
-            self._sids = self.gallery.list_students()
-            self._sids_at = now
+        self._relist()
         datas = [self.gallery.load_student(sid) for sid in self._sids]  # cached dicts
         idx = self._index
         if idx is None or not idx.is_current(self._sids, datas, prior):
@@ -265,9 +290,6 @@ class FaceBodyTracker:
         _reference: bool = False,
     ) -> tuple[str | None, float, float, str, float]:
         """Return (student_id, face_sim, body_sim, conf, cost)."""
-        best_sid, best_cost = None, 1.0
-        best_face, best_body = 0.0, 0.0
-        second_cost = 1.0
         idcfg = _identity_cfg()
         match_mode = str(idcfg.get("match_mode", "body_color"))
         color_w = _clothing_color_weight() * float(
@@ -296,7 +318,6 @@ class FaceBodyTracker:
             stats = self._pass1_reference(face_emb, body_emb, color_desc, use_color, prior)
         cand: dict[str, dict] = {}
         abs_color: dict[str, float] = {}
-        shoe_decisive_any = False
         for sid, has_face, fs, has_body, bs, cs_abs, shoe in stats:
             if not has_face and not has_body:
                 continue
@@ -316,27 +337,50 @@ class FaceBodyTracker:
             base_cost = a * (1 - fs) + (1 - a) * (1 - bs)
             if cs_abs is not None:
                 abs_color[sid] = cs_abs
-                if shoe:
-                    shoe_decisive_any = True
             cand[sid] = {
                 "fs": fs, "bs": bs, "a": a, "base": base_cost,
                 "face_sims": has_face, "cs_abs": cs_abs,
                 "shoe_decisive": bool(cs_abs is not None and shoe),
             }
 
+        fuse = dict(color_w=color_w, use_relative=use_relative, rel_temp=rel_temp, color_sep=color_sep)
+        staff = [sid for sid in cand if sid in self._staff]
+        if not staff:
+            return self._decide(cand, self._fuse(cand, abs_color, **fuse), prior, color_sep)
+        # The teacher (staff) takes a person only when clearly more alike than every
+        # student; otherwise the students are decided exactly as without the teacher.
+        students = {sid: c for sid, c in cand.items() if sid not in self._staff}
+        s_color = {sid: v for sid, v in abs_color.items() if sid not in self._staff}
+        result = self._decide(students, self._fuse(students, s_color, **fuse), prior, color_sep)
+        costs = self._fuse(cand, abs_color, **fuse)  # everyone, as one gallery
+        sid = min(staff, key=lambda k: costs[k])
+        cost, rival = costs[sid], min((costs[k] for k in students), default=1.0)
+        fs, bs = float(cand[sid]["fs"]), float(cand[sid]["bs"])
+        if (
+            cost <= float(idcfg.get("staff_max_cost", 0.45))
+            and rival - cost >= float(idcfg.get("staff_margin", 0.06))
+            and not (fs < 0.25 and bs < 0.38 and cost > 0.40)
+        ):
+            return sid, fs, bs, ("high" if cost < 0.30 else "medium"), cost
+        return result
+
+    @staticmethod
+    def _fuse(cand: dict[str, dict], abs_color: dict[str, float], *, color_w: float,
+              use_relative: bool, rel_temp: float, color_sep: float) -> dict[str, float]:
+        """Pass 2: each candidate's cost, fusing appearance with (relative) clothing
+        scores. Relative scores and the body tie test are taken over ``cand``."""
         rel_color = (
             relative_color_scores(abs_color, temperature=rel_temp)
             if (use_relative and len(abs_color) >= 2)
             else {k: float(v) for k, v in abs_color.items()}
         )
-
-        # Pass 2: fuse costs with (relative) clothing scores.
         # When top body matches are nearly tied (e.g. stu_01↔stu_03 ~0.80),
         # do NOT short-circuit on body alone — let clothing/shoes break the tie.
         body_scores = sorted((float(c["bs"]) for c in cand.values()), reverse=True)
         body_ambiguous = (
             len(body_scores) >= 2 and (body_scores[0] - body_scores[1]) < 0.085
         )
+        costs: dict[str, float] = {}
         for sid, c in cand.items():
             cost = float(c["base"])
             cs = rel_color.get(sid) if sid in rel_color else c["cs_abs"]
@@ -368,9 +412,22 @@ class FaceBodyTracker:
                     cost = min(cost, 0.70 * cost + 0.30 * body_cost)
                 else:
                     cost = min(cost, body_cost)
+            costs[sid] = cost
+        return costs
+
+    def _decide(self, cand: dict[str, dict], costs: dict[str, float], prior: GalleryColorPrior | None,
+                color_sep: float) -> tuple[str | None, float, float, str, float]:
+        """Best candidate if it is cheap enough and clear of the runner-up:
+        (student_id, face_sim, body_sim, conf, cost)."""
+        idcfg = _identity_cfg()
+        best_sid, best_cost = None, 1.0
+        best_face, best_body = 0.0, 0.0
+        second_cost = 1.0
+        for sid, cost in costs.items():
             if cost < best_cost:
                 second_cost = best_cost
-                best_cost, best_sid, best_face, best_body = cost, sid, fs, bs
+                best_cost, best_sid = cost, sid
+                best_face, best_body = float(cand[sid]["fs"]), float(cand[sid]["bs"])
             elif cost < second_cost:
                 second_cost = cost
 
@@ -378,7 +435,7 @@ class FaceBodyTracker:
         thr = float(self.match_threshold)
         if prior is not None and color_sep >= 0.15:
             thr = min(0.62, thr + 0.05)
-        if shoe_decisive_any:
+        if any(c["shoe_decisive"] for c in cand.values()):
             thr = min(0.64, thr + 0.02)
         if best_sid is None or best_cost > thr:
             return None, best_face, best_body, "low", best_cost

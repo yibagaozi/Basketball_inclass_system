@@ -161,6 +161,10 @@ identity:
   clothing_color_rel_temperature: 0.12    # soft margin scale (lower = sharper)
   # Require clearer margin vs 2nd-best (stu_01↔stu_03 body sim ~0.82)
   ambiguity_margin: 0.045
+  # 教师（staff.json 里的 staff_NN）只在明显更像时才认成教师：代价不超过 staff_max_cost，
+  # 且比最像的学生低 staff_margin 以上；否则按没有教师时的结果认学生。
+  staff_max_cost: 0.45
+  staff_margin: 0.06
   # Sticky track ID: resist overwrite during brief gallery confusion (release/occlusion)
   sticky_protect_conf: [high, medium, sticky]
   sticky_overwrite_cost_margin: 0.14

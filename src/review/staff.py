@@ -3,6 +3,12 @@
 The card's pieces say where the person was (camera, track, time). Their frames are read
 back from the recordings at full resolution and enrolled with the same face / body /
 clothing-colour embedders as enrollment, into a new ``staff_NN`` entry marked as staff.
+
+The entry is made like a student's: about as many samples, from the enrollment camera,
+and only of the teacher. A card is not always one person (the track jumps to someone
+next to the teacher), so frames where another person's box covers the teacher are not
+used, three times more frames than needed are read, and the share least alike (body
+embedding) is dropped before the samples are taken.
 """
 
 from __future__ import annotations
@@ -21,8 +27,11 @@ import src.config as config
 from src.review.build import default_name, diag_dir, lesson_info, review_root, sample_even
 from src.review.store import read_poses
 
-ENROLL_CAM = "cam_03"  # the enrollment camera: faces are largest there
+ENROLL_CAM = "cam_03"  # the enrollment camera: students' samples come from there
 MARGIN = 0.3  # crop margin around the person box (share of box size)
+CROWD_MAX = 0.05  # a sample frame: at most this share of the person's box under another person's box
+READ_PER_SAMPLE = 3  # frames read per sample wanted
+KEEP_SHARE = 0.6  # of the frames read, the share most alike that is kept (the rest may be someone else)
 
 
 def card_pieces(cards_doc: dict[str, Any], card_ids: list[str]) -> list[dict[str, Any]]:
@@ -36,21 +45,25 @@ def card_pieces(cards_doc: dict[str, Any], card_ids: list[str]) -> list[dict[str
     return sorted((dict(rows[i], idx=i) for i in idx), key=lambda r: (r["t0"], r["cam"]))
 
 
-def pick_pieces(pieces: list[dict[str, Any]], n: int) -> list[dict[str, Any]]:
-    """At most n pieces spread over the class, about half from the enrollment camera when it has them."""
-    own = [p for p in pieces if p["cam"] == ENROLL_CAM]
-    other = [p for p in pieces if p["cam"] != ENROLL_CAM]
-    n_own = min(len(own), max(math.ceil(n / 2), n - len(other)))
-    take = lambda items, k: sample_even(items, k) if k > 0 else []  # noqa: E731  (sample_even(x, 0) = all)
-    chosen = take(own, n_own) + take(other, n - n_own)
-    return sorted(chosen, key=lambda r: (r["t0"], r["cam"]))
+def covered(box: list[float], others: list[list[float]]) -> float:
+    """Largest share of ``box`` that one of ``others`` covers."""
+    x1, y1, x2, y2 = map(float, box)
+    area = max(1e-6, (x2 - x1) * (y2 - y1))
+    best = 0.0
+    for o in others:
+        iw = min(x2, float(o[2])) - max(x1, float(o[0]))
+        ih = min(y2, float(o[3])) - max(y1, float(o[1]))
+        if iw > 0 and ih > 0:
+            best = max(best, iw * ih / area)
+    return best
 
 
-def locate(poses_path: Path, chosen: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """For each piece, the saved pose frame nearest its middle where its track is seen:
-    {cam, frame, t, bbox, keypoints, idx}."""
+def locate(poses_path: Path, pieces: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """For each piece, the saved pose frame nearest its middle where its track is seen and
+    no other person's box covers more than CROWD_MAX of it: {cam, frame, t, bbox,
+    keypoints, idx}. Pieces without such a frame are left out."""
     by_cam: dict[str, list[dict[str, Any]]] = {}
-    for p in chosen:
+    for p in pieces:
         by_cam.setdefault(p["cam"], []).append(p)
     best: dict[int, tuple[float, dict[str, Any]]] = {}
     for fr in read_poses(poses_path, cams=set(by_cam)):
@@ -61,11 +74,38 @@ def locate(poses_path: Path, chosen: list[dict[str, Any]]) -> list[dict[str, Any
             hit = next((q for q in fr["persons"] if q.get("track_id") == p["track_id"] and q.get("bbox")), None)
             if hit is None:
                 continue
+            others = [q["bbox"] for q in fr["persons"] if q is not hit and q.get("bbox")]
+            if covered(hit["bbox"], others) > CROWD_MAX:
+                continue
             d = abs(t - (p["t0"] + p["t1"]) / 2.0)
             if p["idx"] not in best or d < best[p["idx"]][0]:
                 best[p["idx"]] = (d, {"cam": fr["cam"], "frame": fr["frame"], "t": t, "bbox": hit["bbox"],
                                       "keypoints": hit.get("keypoints"), "idx": p["idx"]})
-    return sorted((v for _, v in best.values()), key=lambda s: (s["cam"], s["frame"]))
+    return sorted((v for _, v in best.values()), key=lambda s: (s["t"], s["cam"]))
+
+
+def pick_frames(located: list[dict[str, Any]], n: int) -> list[dict[str, Any]]:
+    """At most n located frames spread over the class: from the enrollment camera, where
+    the students were enrolled, and only when it has too few from the other cameras."""
+    own = [s for s in located if s["cam"] == ENROLL_CAM]
+    other = [s for s in located if s["cam"] != ENROLL_CAM]
+    take = lambda items, k: sample_even(items, k) if k > 0 else []  # noqa: E731  (sample_even(x, 0) = all)
+    chosen = take(own, n)
+    chosen += take(other, n - len(chosen))
+    return sorted(chosen, key=lambda s: (s["t"], s["cam"]))
+
+
+def most_alike(embs: list[np.ndarray], keep: int) -> list[int]:
+    """Indices of the ``keep`` embeddings nearest the medoid (the one most like all the
+    others), nearest first. The teacher is most of the frames, so the medoid is the teacher."""
+    if not embs:
+        return []
+    m = np.stack([np.asarray(e, np.float64).reshape(-1) for e in embs])
+    m /= np.linalg.norm(m, axis=1, keepdims=True) + 1e-8
+    sim = m @ m.T
+    medoid = int(np.argmax(sim.sum(axis=1)))
+    order = sorted(range(len(embs)), key=lambda i: (-sim[medoid, i], i))
+    return order[:max(1, min(keep, len(embs)))]
 
 
 def _crop(frame: np.ndarray, s: dict[str, Any]) -> dict[str, Any]:
@@ -124,25 +164,33 @@ def _next_staff_id(root: Path) -> str:
     return f"staff_{n:02d}"
 
 
-def _sheet(crops: list[dict[str, Any]], path: Path, cell=(96, 192), cols=10) -> None:
-    """All sample crops on one image, to check that every one of them is the teacher."""
+def _sheet(crops: list[dict[str, Any]], dropped: list[dict[str, Any]], path: Path,
+           cell=(96, 192), cols=10) -> None:
+    """The samples on one image, to check that every one of them is the teacher; then,
+    framed in red, the frames that were read but dropped as least alike."""
     cw, ch = cell
-    rows = max(1, math.ceil(len(crops) / cols))
+    cells = [(c, False) for c in crops] + [(c, True) for c in dropped]
+    rows = max(1, math.ceil(len(crops) / cols)) + (math.ceil(len(dropped) / cols) if dropped else 0)
     sheet = np.full((rows * (ch + 18), cols * cw, 3), 255, np.uint8)
-    for i, c in enumerate(crops):
+    n_rows_kept = max(1, math.ceil(len(crops) / cols))
+    for i, (c, gone) in enumerate(cells):
+        k = i if not gone else n_rows_kept * cols + (i - len(crops))
         img = c["img"]
         scale = min(cw / img.shape[1], ch / img.shape[0])
         small = cv2.resize(img, (max(1, int(img.shape[1] * scale)), max(1, int(img.shape[0] * scale))))
-        y, x = (i // cols) * (ch + 18), (i % cols) * cw
+        y, x = (k // cols) * (ch + 18), (k % cols) * cw
         sheet[y:y + small.shape[0], x:x + small.shape[1]] = small
-        cv2.putText(sheet, f"{c['cam'][-2:]} {int(c['t'] // 60)}:{c['t'] % 60:04.1f}", (x + 2, y + ch + 13),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.38, (60, 60, 60), 1)
+        ink = (40, 40, 220) if gone else (60, 60, 60)
+        if gone:
+            cv2.rectangle(sheet, (x + 1, y + 1), (x + small.shape[1] - 2, y + small.shape[0] - 2), ink, 2)
+        cv2.putText(sheet, f"{'x ' if gone else ''}{c['cam'][-2:]} {int(c['t'] // 60)}:{c['t'] % 60:04.1f}",
+                    (x + 2, y + ch + 13), cv2.FONT_HERSHEY_SIMPLEX, 0.38, ink, 1)
     path.parent.mkdir(parents=True, exist_ok=True)
     cv2.imwrite(str(path), sheet)
 
 
 def add_staff_from_cards(run: str, card_ids: list[str], *, name: str | None = None, gallery: str | None = None,
-                         samples: int = 40, log: Callable[[str], None] = print) -> str:
+                         samples: int = 8, log: Callable[[str], None] = print) -> str:
     """Enroll the person of ``card_ids`` (review page of diagnosis ``run``) into ``gallery``
     (default: the diagnosis's) as a new staff entry. Returns its id."""
     from src.identity.enrollment import EnrollmentGallery, read_staff_ids, staff_enrollment_doc, write_staff_ids
@@ -156,6 +204,12 @@ def add_staff_from_cards(run: str, card_ids: list[str], *, name: str | None = No
     cards_p = out / "cards.json"
     if not cards_p.is_file():
         raise SystemExit(f"找不到 {cards_p}：先用 review.py build --diag {run} 生成复核页")
+    try:
+        built = json.loads((out / "build.json").read_text(encoding="utf-8")).get("diag")
+    except (OSError, ValueError):
+        built = None
+    if built and built != run:  # the card numbers belong to the run the page was last built from
+        raise SystemExit(f"复核页 {out.name} 现在是 {built} 的，卡片编号也是它的：用 --diag {built}")
     poses = ddir / "poses.jsonl.gz"
     if not poses.is_file():
         raise SystemExit(f"找不到 {poses}（诊断时要加 --save-poses）")
@@ -174,20 +228,27 @@ def add_staff_from_cards(run: str, card_ids: list[str], *, name: str | None = No
     pieces = [p for p in card_pieces(json.loads(cards_p.read_text(encoding="utf-8")), card_ids) if files.get(p["cam"])]
     if not pieces:
         raise SystemExit("这些卡片没有可用的小段（或 run.json 里没有对应机位的录像）")
-    chosen = pick_pieces(pieces, samples)
-    located = locate(poses, chosen)
+    located = locate(poses, pieces)
+    if not located:
+        raise SystemExit("这些卡片上找不到没被别人挡住的画面，换卡片")
+    want = pick_frames(located, samples * READ_PER_SAMPLE)
     by_cam: dict[str, list[dict[str, Any]]] = {}
-    for s in located:
+    for s in want:
         by_cam.setdefault(s["cam"], []).append(s)
-    log(f"卡片 {', '.join(card_ids)}：{len(pieces)} 个小段，取 {len(located)} 个样本（"
+    log(f"卡片 {', '.join(card_ids)}：{len(pieces)} 个小段，{len(located)} 个没被挡住，读 {len(want)} 帧（"
         + "，".join(f"{c} {len(v)}" for c, v in sorted(by_cam.items())) + "），从头读录像…")
     with ThreadPoolExecutor(max_workers=max(1, len(by_cam))) as ex:  # decoding runs outside the GIL
         parts = list(ex.map(lambda kv: read_crops(files[kv[0]], kv[1], log), sorted(by_cam.items())))
-    crops = sorted((c for part in parts for c in part), key=lambda c: c["t"])
-    if not crops:
+    read = sorted((c for part in parts for c in part), key=lambda c: c["t"])
+    if not read:
         raise SystemExit("一个样本也没读到")
 
     from src.identity.perception import _estimate_face_bbox
+
+    embs = [g.body_embedder.embed(c["img"], c["box"]) for c in read]
+    kept = set(most_alike(embs, math.ceil(KEEP_SHARE * len(read))))
+    dropped = [c for i, c in enumerate(read) if i not in kept]
+    crops = sample_even([c for i, c in enumerate(read) if i in kept], samples)
 
     new = _next_staff_id(g.root)
     faces = 0
@@ -196,7 +257,8 @@ def add_staff_from_cards(run: str, card_ids: list[str], *, name: str | None = No
         g.add_body_sample(new, c["img"], c["box"])
         g.add_clothing_color_sample(new, c["img"], c["box"], keypoints=c["kp"])
     g.save_meta(new, new, {"enroll_mode": "review_card", "diag": run, "cards": list(card_ids),
-                           "n_samples": len(crops), "n_faces": faces})
+                           "n_samples": len(crops), "n_faces": faces, "n_read": len(read),
+                           "n_dropped": len(dropped)})
     write_staff_ids(g.root, set(staff) | {new})
 
     live = config.DATA / "outputs" / "live" / str(gallery)
@@ -208,7 +270,8 @@ def add_staff_from_cards(run: str, card_ids: list[str], *, name: str | None = No
         doc = staff_enrollment_doc(json.loads(doc_p.read_text(encoding="utf-8")), g.root, set(staff) | {new})
         doc_p.write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8")
     sheet = out / f"{new}_samples.jpg"
-    _sheet(crops, sheet)
+    _sheet(crops, dropped, sheet)
+    log(f"读到 {len(read)} 帧，最不像的 {len(dropped)} 帧不用（图上红框）")
     log(f"{new} → {g.root / new}：{len(crops)} 个样本，其中 {faces} 个有人脸；已标为教师")
-    log(f"请打开 {sheet} 确认每一张都是教师；有别人时：python gallery_edit.py delete {gallery} {new}，换卡片重来")
+    log(f"请打开 {sheet} 确认红框以外每一张都是教师；有别人时：python gallery_edit.py delete {gallery} {new}，换卡片重来")
     return new
