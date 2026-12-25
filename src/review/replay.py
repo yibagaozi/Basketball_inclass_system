@@ -192,6 +192,7 @@ def replay_actions(
             progress(f"复现到 {t_ms / 60000.0:.1f} 分钟，已出 {len(events)} 个动作")
     return {"events": events, "boxes": boxes, "settings": {**st, "round_ms": round_ms, "rounds": rounds,
                                                             "hops": len(split.get("hops") or ()),
+                                                            "gaps": len(split.get("gaps") or ()),
                                                             "offsets_ms": offs,
                                                             "calib_dir": str(calib_dir) if calib_dir else None,
                                                             "seconds": round(time.time() - t_wall, 1)}}

@@ -257,6 +257,7 @@ def add_staff_from_cards(run: str, card_ids: list[str], *, name: str | None = No
         g.add_body_sample(new, c["img"], c["box"])
         g.add_clothing_color_sample(new, c["img"], c["box"], keypoints=c["kp"])
     g.save_meta(new, new, {"enroll_mode": "review_card", "diag": run, "cards": list(card_ids),
+                           "lesson_date": lesson_info(run_meta, run)["date"],
                            "n_samples": len(crops), "n_faces": faces, "n_read": len(read),
                            "n_dropped": len(dropped)})
     write_staff_ids(g.root, set(staff) | {new})

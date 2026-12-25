@@ -314,7 +314,7 @@ def _rtmw_cameras(arg: list[str] | None, save_poses: bool) -> list[str] | None:
 
 
 def main() -> None:
-    from src.identity.enrollment import EnrollmentGallery
+    from src.identity.enrollment import EnrollmentGallery, recording_date, staff_sample_date
     from src.review.store import DirectReader, FrameReader, PieceCollector, PoseWriter, match_track_ids
     from src.streaming.fast_path import TimestampRingBuffer
     from src.streaming.live_perception import LivePerception
@@ -376,7 +376,12 @@ def main() -> None:
         names[s] = "教师" if names[s] in ("", s) else f"教师 {names[s]}"
     rings = {c: TimestampRingBuffer() for c in CAMS}
     rtmw = _rtmw_cameras(args.rtmw_cameras, args.save_poses)
-    per = LivePerception(args.gallery_session, rings, gallery=gallery, rtmw_cameras=rtmw)
+    lesson_date = next(filter(None, map(recording_date, files.values())), None)
+    for s in sorted(staff & set(names)):
+        day = staff_sample_date(gallery.root, s)
+        if lesson_date and day and day != lesson_date:
+            print(f"[diag] {names[s]}（{s}）是 {day} 录的，这堂课是 {lesson_date}：衣着不算数，人脸也像才认成教师", flush=True)
+    per = LivePerception(args.gallery_session, rings, gallery=gallery, rtmw_cameras=rtmw, lesson_date=lesson_date)
     print(f"[diag] 加载模型…（注册库 {len(students)} 人；RTMW 姿态："
           f"{'全部机位' if rtmw is None else (','.join(rtmw) or '不跑')}）", flush=True)
     per.preload(ball=False)

@@ -6,6 +6,8 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import os
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -243,3 +245,63 @@ def test_a_teacher_entry_like_a_student_takes_nobody_from_them(tmp_path, monkeyp
     after = [trk.FaceBodyTracker(gallery=EnrollmentGallery("lesson"))._match_gallery(*q) for q in queries]
     assert sum(a[0] == "stu_03" for a in after) >= sum(b[0] == "stu_03" for b in before) - 5
     assert all(a == b or a[0] == "staff_01" for a, b in zip(after, before))
+
+
+def test_staff_sample_date(tmp_path, monkeypatch):
+    from src import config
+    from src.identity.enrollment import recording_date, staff_sample_date
+
+    assert recording_date(r"data\sessions\909104f8\20261009083705_cam_03.mkv") == "2026-10-09"
+    assert recording_date("/x/20261120130200_cam_01_fixed.mkv") == "2026-11-20"
+    assert recording_date("rtsp://10.0.0.1/cam_01") is None and recording_date(None) is None
+    monkeypatch.setattr(config, "DATA", tmp_path / "data")
+    d = tmp_path / "g" / "staff_01"
+    d.mkdir(parents=True)
+    assert staff_sample_date(tmp_path / "g", "staff_01") is None  # no samples, no meta
+    np.save(d / "body_000.npy", np.zeros(4))
+    os.utime(d / "body_000.npy", (1_795_000_000, 1_795_000_000))
+    assert staff_sample_date(tmp_path / "g", "staff_01") == time.strftime("%Y-%m-%d", time.localtime(1_795_000_000))
+    # an entry made by add-staff before it stored the day: through its diagnosis
+    (d / "meta.json").write_text(json.dumps({"diag": "rvtest2"}), encoding="utf-8")
+    run = tmp_path / "data" / "outputs" / "diag" / "rvtest2"
+    run.mkdir(parents=True)
+    (run / "run.json").write_text(json.dumps({"files": {"cam_03": "s/20261009083705_cam_03.mkv"}}), encoding="utf-8")
+    assert staff_sample_date(tmp_path / "g", "staff_01") == "2026-10-09"
+    (d / "meta.json").write_text(json.dumps({"source": "s/20260918080300_cam_01.mkv"}), encoding="utf-8")
+    assert staff_sample_date(tmp_path / "g", "staff_01") == "2026-09-18"
+    (d / "meta.json").write_text(json.dumps({"diag": "rvtest2", "lesson_date": "2026-11-06"}), encoding="utf-8")
+    assert staff_sample_date(tmp_path / "g", "staff_01") == "2026-11-06"
+
+
+def test_on_another_day_the_teacher_needs_the_face(tmp_path, monkeypatch):
+    """The teacher's clothes of one day must not take students of another day."""
+    import src.identity.tracker as trk
+    from src.identity.enrollment import EnrollmentGallery
+    from tests.test_tracker_equivalence import _color, _make_gallery, _query, _unit
+
+    rng = np.random.default_rng(23)
+    g, protos = _make_gallery(tmp_path, monkeypatch, rng, n=12, name="lesson")
+    tb, tc, tf = _unit(rng), _color(rng), _unit(rng)
+    dressed_alike = [(None, _unit(rng, base=tb, noise=0.07), 0.0, _color(rng, tc)) for _ in range(60)]
+    queries = [_query(rng, protos) for _ in range(150)] + dressed_alike
+    before = [trk.FaceBodyTracker(gallery=EnrollmentGallery("lesson"))._match_gallery(*q) for q in queries]
+    _teacher_entry(g.root, rng, tb, tc)
+    d = g.root / "staff_01"
+    for k in range(3):
+        np.save(d / f"face_{k:03d}.npy", _unit(rng, base=tf, noise=0.03))
+    (d / "meta.json").write_text(json.dumps({"lesson_date": "2026-10-09"}), encoding="utf-8")
+
+    def match(day, qs):
+        t = trk.FaceBodyTracker(gallery=EnrollmentGallery("lesson"), lesson_date=day)
+        return [t._match_gallery(*q) for q in qs]
+
+    assert sum(r[0] == "staff_01" for r in match("2026-10-09", dressed_alike)) >= 50  # the same day: as before
+    assert match(None, queries) == match("2026-10-09", queries)  # day unknown: as before
+    # another day, no face: as if the teacher were not enrolled (up to float32 rounding)
+    other = match("2026-11-20", queries)
+    assert [(r[0], r[3]) for r in other] == [(r[0], r[3]) for r in before]
+    assert np.allclose([(r[1], r[2], r[4]) for r in other], [(r[1], r[2], r[4]) for r in before], atol=1e-5)
+    with_face = [(_unit(rng, base=tf, noise=0.03), q[1], 0.2, q[3]) for q in dressed_alike]
+    assert sum(r[0] == "staff_01" for r in match("2026-11-20", with_face)) >= 50
+    other_face = [(_unit(rng), q[1], 0.2, q[3]) for q in dressed_alike]
+    assert not any(r[0] == "staff_01" for r in match("2026-11-20", other_face))

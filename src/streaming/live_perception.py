@@ -126,8 +126,11 @@ class LivePerception:
         metrics: Any = None,
         feature_interval: int = 1,
         rtmw_cameras: Iterable[str] | None = None,
+        lesson_date: str | None = None,
     ):
         self.session_id = session_id
+        # "2026-11-20": staff samples from another day are matched by face only (tracker.py)
+        self.lesson_date = lesson_date
         # Opt-in (defaults = every frame / every pose camera, as before):
         # feature_interval N > 1: a track already identified with "high" confidence
         # recomputes face embedding + clothing colour at most every N frames (body
@@ -169,7 +172,7 @@ class LivePerception:
 
     def _tracker(self, camera_id: str):
         if camera_id not in self._trackers:
-            self._trackers[camera_id] = _create_tracker(self.gallery)
+            self._trackers[camera_id] = _create_tracker(self.gallery, self.lesson_date)
         return self._trackers[camera_id]
 
     def _ensure_id_models(self) -> None:

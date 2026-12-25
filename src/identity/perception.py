@@ -352,11 +352,12 @@ def compute_alpha(face_bbox: list[float] | None, face_score: float = 1.0) -> flo
     return min(high, max(low, high * 0.5))
 
 
-def _create_tracker(gallery: EnrollmentGallery) -> FaceBodyTracker:
+def _create_tracker(gallery: EnrollmentGallery, lesson_date: str | None = None) -> FaceBodyTracker:
     cfg = _identity_cfg()
     return FaceBodyTracker(
         gallery=gallery,
         match_threshold=cfg.get("gallery_match_cost_threshold", 0.65),
+        lesson_date=lesson_date,
     )
 
 

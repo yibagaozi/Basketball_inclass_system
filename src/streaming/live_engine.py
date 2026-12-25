@@ -155,6 +155,7 @@ class LiveEngine:
             # opt-ins, default off: see docs/实时推理观测与精度评估.md
             feature_interval=int(inf_cfg.get("feature_interval") or 1),
             rtmw_cameras=inf_cfg.get("rtmw_cameras"),
+            lesson_date=time.strftime("%Y-%m-%d"),
         )
         self._emitted: list[dict[str, Any]] = []
         self._stop = threading.Event()

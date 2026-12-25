@@ -8,7 +8,7 @@ import pytest
 
 from src.action.registry import fit_action_type, parse_action_types
 from src.streaming.fast_path import TimestampRingBuffer
-from src.streaming.live_action import ActionDetectCache, _is_hop, detect_live_actions
+from src.streaming.live_action import ActionDetectCache, _is_hop, detect_live_actions, is_new_action
 
 H = 500.0  # person box height (px)
 
@@ -73,6 +73,48 @@ def test_hop_splits_the_sequence_and_stops_a_fake_layup():
     assert len(rel) == 2 and rel[0] < 200 * 66.7 < rel[1]
     for c in split:  # no action spans the hop
         assert c["end_ms"] < 200 * 66.7 or c["start_ms"] >= 200 * 66.7
+
+
+def _away_ring(away_ms):
+    """stu_01 (track 1) stands at x=300, is out of the picture for ``away_ms``, comes back at
+    x=1500 as track 2 and shoots there. Nobody else is ever seen, so it is no change of person."""
+    ring, ball = TimestampRingBuffer(capacity_ms=60_000), TimestampRingBuffer(capacity_ms=60_000)
+    for i in range(320):
+        back = i >= 200
+        p = _person("stu_01", 2 if back else 1, 1500.0 if back else 300.0, i, peak=230 <= i <= 236)
+        ring.push(i * 66.7 + (away_ms if back else 0.0), i + 1, {"persons": [p]})
+    return ring, ball
+
+
+def test_an_absence_splits_the_sequence():
+    ring, ball = _away_ring(20_000.0)
+    glued = detect_live_actions(ring, ball, student_ids=["stu_01"], split_hops=False)
+    # without the cut: one "layup" from before the absence to the shot after it
+    assert any(c["action_type"] == "layup" and c["end_ms"] - c["start_ms"] > 20_000 for c in glued)
+    stats: dict = {}
+    split = detect_live_actions(ring, ball, student_ids=["stu_01"], stats=stats)
+    assert stats == {"gaps": {("stu_01", 201)}}
+    shots = [c for c in split if c["release_ms"] is not None]
+    assert [c["action_type"] for c in shots] == ["free_throw"]
+    assert shots[0]["start_ms"] >= 200 * 66.7 + 20_000.0
+    # a few frames without a match (0.5 s) are not an absence
+    ring, ball = _away_ring(0.0)
+    items = [it for it in ring.snapshot() if not 100 <= it.frame_idx < 107]
+    stats = {}
+    detect_live_actions([it for it in items if it.frame_idx <= 200], ball, student_ids=["stu_01"], stats=stats)
+    assert stats == {}
+
+
+def test_one_release_is_reported_once():
+    layup = {"student_id": "stu_01", "action_type": "layup", "release_ms": 10_000.0, "start_ms": 7_000.0}
+    again = {"student_id": "stu_01", "action_type": "free_throw", "release_ms": 10_066.0, "start_ms": 9_000.0}
+    assert not is_new_action(again, [layup])  # the same shot, classified again with fewer frames
+    assert is_new_action({**again, "student_id": "stu_02"}, [layup])
+    assert is_new_action({**again, "release_ms": 11_700.0}, [layup])
+    # a breakthrough has no release: only its own type counts
+    drive = {"student_id": "stu_01", "action_type": "triple_threat", "release_ms": None, "start_ms": 10_000.0}
+    assert is_new_action(drive, [layup]) and is_new_action(layup, [drive])
+    assert not is_new_action({**drive, "start_ms": 10_500.0}, [drive])
 
 
 def test_split_with_cache_and_window_matches_without_cache():

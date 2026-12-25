@@ -165,6 +165,8 @@ identity:
   # 且比最像的学生低 staff_margin 以上；否则按没有教师时的结果认学生。
   staff_max_cost: 0.45
   staff_margin: 0.06
+  # 教师样本是别的日子录的（衣着已经换了）：人脸相似度还要达到这个值，才认成教师。
+  staff_other_day_min_face: 0.50
   # 跟踪关联：gated = 只在预测位置附近找下一帧的框，再整体最优分配（默认）；
   # legacy = 2.2.0 的做法（逐条轨迹贪心，外观像就能接到很远的人身上），用来对比。
   track_association: gated

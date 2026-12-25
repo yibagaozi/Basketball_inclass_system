@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import json
+import re
+import time
 from pathlib import Path
 
 import numpy as np
 
+from src import config
 from src.config import data_path
 from src.identity.embedders import BodyEmbedder, FaceEmbedder, create_body_embedder, create_face_embedder
 
@@ -52,6 +55,41 @@ def write_staff_ids(gallery_root: Path, ids) -> Path:
     tmp.write_text(json.dumps({"staff_ids": ids}, indent=2) + "\n", encoding="ascii")
     tmp.replace(p)
     return p
+
+
+_RECORDING_RE = re.compile(r"(?:^|[\\/])(20\d\d)(\d\d)(\d\d)\d{6}_cam_\d", re.I)
+
+
+def recording_date(path) -> str | None:
+    """"2026-10-09" from .../20261009083705_cam_03.mkv; None for any other name."""
+    m = _RECORDING_RE.search(str(path or ""))
+    return "-".join(m.groups()) if m else None
+
+
+def staff_sample_date(gallery_root: Path, staff_id: str) -> str | None:
+    """The day a staff entry's samples show (what the teacher wore that day): its
+    ``meta.json`` (``lesson_date``, the recording it came from, or the diagnosis its
+    review cards came from), else the day the sample files were written."""
+    d = Path(gallery_root) / staff_id
+    try:
+        meta = json.loads((d / "meta.json").read_bytes().decode("utf-8-sig"))
+    except (OSError, ValueError):
+        meta = {}
+    if not isinstance(meta, dict):
+        meta = {}
+    day = str(meta.get("lesson_date") or "") or recording_date(meta.get("source"))
+    if not day and meta.get("diag"):
+        try:
+            run = json.loads((config.DATA / "outputs" / "diag" / str(meta["diag"]) / "run.json").read_text(encoding="utf-8"))
+            day = next(filter(None, map(recording_date, (run.get("files") or {}).values())), None)
+        except (OSError, ValueError, AttributeError):
+            day = None
+    if not day:
+        try:
+            day = time.strftime("%Y-%m-%d", time.localtime(max(p.stat().st_mtime for p in d.glob("body_*.npy"))))
+        except (OSError, ValueError):
+            return None
+    return day
 
 
 def staff_enrollment_doc(doc: dict, gallery_root: Path, staff) -> dict:

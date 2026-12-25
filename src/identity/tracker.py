@@ -10,7 +10,7 @@ import numpy as np
 
 from src.identity.association import GateParams, assign, covered_share, new_velocity, predict, stage_costs
 from src.identity.embedders import cosine_sim
-from src.identity.enrollment import EnrollmentGallery
+from src.identity.enrollment import EnrollmentGallery, staff_sample_date
 from src.identity.clothing_color import (
     N_PARTS,
     GalleryColorPrior,
@@ -44,6 +44,14 @@ def _gallery_staff(gallery: Any) -> frozenset[str]:
         return frozenset(fn())
     except (ValueError, OSError, AttributeError):
         return frozenset()
+
+
+def _staff_of_other_days(gallery: Any, staff: frozenset[str], lesson_date: str | None) -> frozenset[str]:
+    """The staff whose samples are from another day than this class."""
+    root = getattr(gallery, "root", None)
+    if not staff or not lesson_date or root is None:
+        return frozenset()
+    return frozenset(s for s in staff if (staff_sample_date(root, s) or lesson_date) != lesson_date)
 
 
 def _stack_rows(rows: list[np.ndarray]) -> np.ndarray | None:
@@ -210,6 +218,9 @@ class FaceBodyTracker:
     _sids_at: float = field(default=-1e9, repr=False)
     _staff: frozenset = field(default_factory=frozenset, repr=False)
     _prior_staff: frozenset | None = field(default=None, repr=False)
+    # The day of this class ("2026-11-20"); None = unknown, staff entries count as of today.
+    lesson_date: str | None = None
+    _staff_other_day: frozenset = field(default_factory=frozenset, repr=False)
 
     def _relist(self) -> None:
         """Gallery folders and staff marker, re-read at most every _GALLERY_RELIST_SEC."""
@@ -217,6 +228,7 @@ class FaceBodyTracker:
         if now - self._sids_at >= _GALLERY_RELIST_SEC:
             self._sids = self.gallery.list_students()
             self._staff = _gallery_staff(self.gallery)
+            self._staff_other_day = _staff_of_other_days(self.gallery, self._staff, self.lesson_date)
             self._sids_at = now
 
     def _ensure_color_prior(self) -> GalleryColorPrior | None:
@@ -354,9 +366,16 @@ class FaceBodyTracker:
             return self._decide(cand, self._fuse(cand, abs_color, **fuse), prior, color_sep)
         # The teacher (staff) takes a person only when clearly more alike than every
         # student; otherwise the students are decided exactly as without the teacher.
+        # Samples from another day show other clothes, so they count only with the face.
         students = {sid: c for sid, c in cand.items() if sid not in self._staff}
         s_color = {sid: v for sid, v in abs_color.items() if sid not in self._staff}
         result = self._decide(students, self._fuse(students, s_color, **fuse), prior, color_sep)
+        need_face = float(idcfg.get("staff_other_day_min_face", 0.50))
+        staff = [k for k in staff if k not in self._staff_other_day or float(cand[k]["fs"]) >= need_face]
+        if not staff:
+            return result
+        cand = {k: c for k, c in cand.items() if k in students or k in staff}
+        abs_color = {k: v for k, v in abs_color.items() if k in cand}
         costs = self._fuse(cand, abs_color, **fuse)  # everyone, as one gallery
         sid = min(staff, key=lambda k: costs[k])
         cost, rival = costs[sid], min((costs[k] for k in students), default=1.0)

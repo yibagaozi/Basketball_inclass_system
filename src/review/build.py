@@ -140,6 +140,7 @@ def build_actions(ddir: Path, out: Path, info: dict[str, Any], run_meta: dict[st
         rep_path.write_text(json.dumps({**res["settings"], "inputs": inputs}, ensure_ascii=False, indent=1),
                             encoding="utf-8")
         log(f"复现完成：{len(res['events'])} 个动作，学号换人处切开 {res['settings'].get('hops', 0)} 次，"
+            f"离开画面处切开 {res['settings'].get('gaps', 0)} 次，"
             f"用时 {res['settings']['seconds']:.0f}s")
     events = [json.loads(line) for line in all_path.read_text(encoding="utf-8").splitlines() if line.strip()]
     boxes = [tuple(b) for b in json.loads(box_path.read_text(encoding="utf-8"))["boxes"]]

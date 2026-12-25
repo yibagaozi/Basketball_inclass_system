@@ -140,6 +140,10 @@ def _usable_raw(k: Any) -> Any:
 HOP_MIN_DX = 0.5        # box-centre shift, in box heights, that a person cannot make in one frame
 HOP_SPEED = 7.5         # box heights per second (≈13 m/s): larger gaps allow proportionally more
 HOP_OVERLAP_IOU = 0.3   # the previous holder's box overlapping the new one = the same person re-tracked
+# A student who leaves the picture and comes back later: the detectors count frames, so
+# without a cut the frames before and after the absence read as one continuous movement
+# (a walk across the court in "one step" → a layup lasting half a minute).
+GAP_MS = 1000.0
 
 
 def _box(p: dict[str, Any]) -> list[float] | None:
@@ -184,12 +188,14 @@ def _student_frames(
     ring: TimestampRingBuffer | list[RingFrame],
     student_ids: list[str],
     breaks: dict[str, list[int]] | None = None,
+    gaps: dict[str, set[int]] | None = None,
 ) -> dict[str, tuple[list[tuple[int, Any]], list[tuple[int, float]], dict[str, Any]]]:
     """One pass over the ring → per student (frames, (frame, ms), identity).
 
     ``breaks`` (optional, filled in): per student, the indices into its frames where the
-    id is on a different person than in the previous frame (needs ``track_id`` or
-    ``bbox`` on the persons; without either nothing is ever split).
+    sequence must be cut: the id is on a different person than in the previous frame
+    (needs ``track_id`` or ``bbox`` on the persons), or the student was away for more
+    than ``GAP_MS``. ``gaps`` (optional, filled in): the ones cut for the absence only.
     """
     out: dict[str, tuple[list, list, dict]] = {sid: ([], [], {}) for sid in student_ids if sid}
     last: dict[str, tuple[float, Any, list[float] | None]] = {}
@@ -209,8 +215,13 @@ def _student_frames(
             seq, meta, _ = out[sid]
             if breaks is not None:
                 tid, box = p.get("track_id"), _box(p)
-                if seq and sid in last and _is_hop(last[sid], ts, tid, box, persons):
-                    breaks.setdefault(sid, []).append(len(seq))
+                if seq and sid in last:
+                    if _is_hop(last[sid], ts, tid, box, persons):
+                        breaks.setdefault(sid, []).append(len(seq))
+                    elif ts - last[sid][0] > GAP_MS:
+                        breaks.setdefault(sid, []).append(len(seq))
+                        if gaps is not None:
+                            gaps.setdefault(sid, set()).add(len(seq))
                 last[sid] = (ts, tid, box)
             seq.append((fid, raw))
             meta.append((fid, ts))
@@ -507,9 +518,10 @@ def detect_live_actions(
     (``fit_action_type``).
 
     ``split_hops``: a student's frames are cut where the id lands on a different person
-    (``_is_hop``) and each piece is searched on its own, so one action never mixes two
-    people's skeletons. ``stats`` (optional): ``stats["hops"]`` collects (student, first
-    frame after the cut) for every cut made.
+    (``_is_hop``) or the student was away for more than ``GAP_MS``, and each piece is
+    searched on its own, so one action never mixes two people's skeletons or two visits.
+    ``stats`` (optional): ``stats["hops"]`` collects (student, first frame after the cut)
+    for every change of person, ``stats["gaps"]`` for every absence.
 
     ``exclude_ids``: enrolled people who are not students (the teacher: the gallery's
     ``staff.json``). They are never searched, and never replaced by the unidentified
@@ -523,7 +535,8 @@ def detect_live_actions(
     if exclude_ids:  # after the fallback: a ring with only the teacher identified gives nothing
         ids = [sid for sid in ids if sid not in exclude_ids]
     breaks: dict[str, list[int]] | None = {} if split_hops else None
-    named = _student_frames(pose_ring, [sid for sid in ids if sid], breaks)  # keypoints converted after the window cut
+    gaps: dict[str, set[int]] = {}
+    named = _student_frames(pose_ring, [sid for sid in ids if sid], breaks, gaps)  # keypoints converted after the window cut
     if cache is not None:
         cache.retain(ids)
     run_release = allowed_types is None or bool(allowed_types & SHOOTING_ACTION_TYPES)
@@ -542,7 +555,8 @@ def detect_live_actions(
         cuts = (breaks or {}).get(sid) if sid else None
         pieces = _segments(len(seq), a, cuts)
         if stats is not None and len(pieces) > 1:
-            stats.setdefault("hops", set()).update((sid, seq[s0][0]) for s0, _ in pieces[1:])
+            for s0, _ in pieces[1:]:
+                stats.setdefault("gaps" if s0 in gaps.get(sid, ()) else "hops", set()).add((sid, seq[s0][0]))
         if sid and pieces:
             seq_all, meta_all = _materialize(seq[a:]), meta[a:]
         else:
@@ -658,6 +672,12 @@ def is_new_action(
     *,
     min_gap_ms: float = 1600.0,
 ) -> bool:
+    """False when this candidate was already reported.
+
+    One release is one action: a shot found again in a later round, when fewer of its
+    frames are left in the ring, can be classified differently (a layup, then a free
+    throw), so releases are compared across types; anything else within its own type.
+    """
     key_t = cand.get("release_ms")
     if key_t is None:
         key_t = cand.get("start_ms")
@@ -665,8 +685,11 @@ def is_new_action(
         return True
     sid = cand.get("student_id")
     atype = cand.get("action_type")
+    has_release = cand.get("release_ms") is not None
     for prev in emitted:
-        if prev.get("student_id") != sid or prev.get("action_type") != atype:
+        if prev.get("student_id") != sid:
+            continue
+        if prev.get("action_type") != atype and not (has_release and prev.get("release_ms") is not None):
             continue
         pt = prev.get("release_ms")
         if pt is None:
