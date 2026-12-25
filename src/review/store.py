@@ -344,15 +344,23 @@ class PieceCollector:
 
 
 def load_pieces(diag_dir: Path) -> list[dict[str, Any]]:
-    """Rows of pieces.npz as dicts (``feat`` None when the embedder gave nothing)."""
-    z = np.load(Path(diag_dir) / "pieces.npz")
+    """Rows of pieces.npz as dicts (``feat`` None when the embedder gave nothing).
+
+    Every ``z[name]`` of an .npz unpacks that whole array again, so each is read once here. Indexing
+    ``z["feat"][i]`` per row kept one full copy of all embeddings per piece: 5 GB for 5 minutes, and
+    growing with the square of the length, more than any machine has for a whole class.
+    """
+    with np.load(Path(diag_dir) / "pieces.npz") as z:
+        a = {k: z[k] for k in ("cam", "track_id", "t0", "t1", "n", "best_t", "bbox", "sid", "img", "quality",
+                               "feat", "has_feat")}
+    feat = np.asarray(a["feat"], np.float32)
     out = []
-    for i in range(len(z["cam"])):
+    for i in range(len(a["cam"])):
         out.append({
-            "cam": str(z["cam"][i]), "track_id": int(z["track_id"][i]),
-            "t0": float(z["t0"][i]), "t1": float(z["t1"][i]), "n": int(z["n"][i]),
-            "best_t": float(z["best_t"][i]), "bbox": [float(v) for v in z["bbox"][i]],
-            "sid": str(z["sid"][i]) or None, "img": str(z["img"][i]), "quality": float(z["quality"][i]),
-            "feat": np.asarray(z["feat"][i], np.float32) if bool(z["has_feat"][i]) else None,
+            "cam": str(a["cam"][i]), "track_id": int(a["track_id"][i]),
+            "t0": float(a["t0"][i]), "t1": float(a["t1"][i]), "n": int(a["n"][i]),
+            "best_t": float(a["best_t"][i]), "bbox": [float(v) for v in a["bbox"][i]],
+            "sid": str(a["sid"][i]) or None, "img": str(a["img"][i]), "quality": float(a["quality"][i]),
+            "feat": feat[i] if bool(a["has_feat"][i]) else None,
         })
     return out

@@ -8,6 +8,7 @@ import math
 import shutil
 import sys
 import threading
+import tracemalloc
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -187,6 +188,26 @@ def test_pieces_cut_tracks_and_pick_unoccluded_crop(tmp_path):
     t2 = [r for r in rows if r["track_id"] == 2]
     assert len(t2) == 1 and t2[0]["sid"] is None and (tmp_path / "pieces" / t2[0]["img"]).is_file()
     assert all(r["feat"] is not None and abs(np.linalg.norm(r["feat"]) - 1) < 1e-4 for r in rows)
+
+
+def test_load_pieces_holds_the_embeddings_once(tmp_path):
+    """A whole class has tens of thousands of pieces: one copy of all embeddings per piece ran out of memory."""
+    n, dim = 400, 128
+    feat = np.random.default_rng(0).normal(size=(n, dim)).astype(np.float32)
+    has = np.arange(n) % 7 != 0
+    np.savez_compressed(
+        tmp_path / "pieces.npz", cam=np.array(["cam_03"] * n, "U8"), track_id=np.arange(n), t0=np.arange(n) * 1.0,
+        t1=np.arange(n) + 0.9, n=np.full(n, 14), best_t=np.arange(n) + 0.5, bbox=np.ones((n, 4), np.float32),
+        sid=np.array(["stu_01", ""] * (n // 2), "U64"), img=np.array([f"{i}.jpg" for i in range(n)], "U96"),
+        quality=np.ones(n, np.float32), feat=feat, has_feat=has)
+    tracemalloc.start()
+    rows = load_pieces(tmp_path)
+    held, _peak = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    assert held < 10 * feat.nbytes  # was n * feat.nbytes
+    assert [r["feat"] is not None for r in rows] == has.tolist()
+    assert all(np.array_equal(r["feat"], feat[i]) for i, r in enumerate(rows) if has[i])
+    assert (rows[3]["cam"], rows[3]["track_id"], rows[3]["sid"], rows[2]["sid"]) == ("cam_03", 3, None, "stu_01")
 
 
 # ------------------------------------------------------------------ cards
